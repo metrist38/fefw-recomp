@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -45,6 +46,14 @@ Uint64 g_pad_snapshot_at = 0;   // SDL ticks; 0 = not due (logged, or gamepads o
 constexpr Uint64 kPadRescanAfterMs[] = {500, 2000, 5000};   // each counted from init or the attempt before
 size_t g_pad_rescan = std::size(kPadRescanAfterMs);         // the next one; the size = none left
 Uint64 g_pad_rescan_from = 0;
+
+// blocked_switch2_pads(): read by the overlay on the presenting thread
+std::atomic<uint32_t> g_blocked_switch2{0};
+
+// The Switch 2 controllers SDL starts through libusb: Joy-Con 2 (right, left), Pro Controller, GameCube controller.
+bool is_switch2_pad(Uint16 vendor, Uint16 product) {
+    return vendor == 0x057E && (product == 0x2066 || product == 0x2067 || product == 0x2069 || product == 0x2073);
+}
 
 input::Event make_event(input::EventType type, uint64_t ts) {
     input::Event e;
@@ -276,8 +285,18 @@ void translate(const SDL_Event& ev) {
             // every joystick, also one SDL has no gamepad mapping for (which gets no GAMEPAD_ADDED)
             const SDL_JoystickID id = ev.jdevice.which;
             const char* name = SDL_GetJoystickNameForID(id);
-            NXLOG_I(kTag, "joystick %u added: \"%s\" %04x:%04x gamepad=%d", static_cast<unsigned>(id), name ? name : "unknown",
-                    SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id), SDL_IsGamepad(id) ? 1 : 0);
+            const Uint16 vendor = SDL_GetJoystickVendorForID(id), product = SDL_GetJoystickProductForID(id);
+            const bool gamepad = SDL_IsGamepad(id);
+            NXLOG_I(kTag, "joystick %u added: \"%s\" %04x:%04x gamepad=%d", static_cast<unsigned>(id), name ? name : "unknown", vendor,
+                    product, gamepad ? 1 : 0);
+            // A Switch 2 controller SDL could not start (it is a plain joystick) because another program has the pad's second USB
+            // interface open: SDL starts the pad through it, and WinUSB lets one program at a time have it. Which program, Windows
+            // does not say. SDL does not try again while the game runs.
+            if (!gamepad && is_switch2_pad(vendor, product) && pad_diag::switch2_in_use(product)) {
+                NXLOG_W(kTag, "joystick %u is a Switch 2 controller another program is using: SDL could not start it",
+                        static_cast<unsigned>(id));
+                g_blocked_switch2.fetch_add(1, std::memory_order_relaxed);
+            }
             break;
         }
 
@@ -698,6 +717,8 @@ void clear_quit() { g_quit = false; }
 void request_quit() { g_quit = true; }
 
 uint64_t ticks_ns() { return SDL_GetTicksNS(); }
+
+uint32_t blocked_switch2_pads() { return g_blocked_switch2.load(std::memory_order_relaxed); }
 
 // ---- gamepad polling, sensors and rumble ------------------------------------------------------------------------------
 
