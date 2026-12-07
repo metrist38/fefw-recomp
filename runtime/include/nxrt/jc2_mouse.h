@@ -39,6 +39,7 @@ struct HostMouse {
     bool focused = false;        // the window has focus and no runtime menu is up
     float u = 0, v = 0;          // the Windows pointer on the game picture (0..1, v down) while the mouse is not captured
     bool pointer = false;        // u, v are valid (not captured, over the picture)
+    float raw_dx = 0, raw_dy = 0;   // the same motion as dx, dy in raw mouse counts, before [mouse] jc2_speed (jc2_mouse_take_look)
 };
 void jc2_mouse_feed(const HostMouse& m);
 // Lining the pointers up (the game layer, main thread): where the Windows pointer was on the picture when it was last free (false: never
@@ -78,6 +79,29 @@ bool jc2_mouse_active();
 // own (pointer-range units) to the next sample. Buttons and the wheel are not affected.
 void jc2_mouse_hold_motion(bool hold);
 void jc2_mouse_inject(float dx, float dy);
+// Game layer, turning a camera with the mouse itself (Fortune's Weave's base camera, fefw_camlook.cpp): the raw mouse counts fed since the
+// last take (HostMouse raw_dx / raw_dy, held or not), and zero after. + = right and down, as the mouse reports them.
+void jc2_mouse_take_look(float* dx, float* dy);
+// Game layer, stepping a menu with the wheel (Fortune's Weave, fefw_menumouse.cpp): the wheel notches fed since the last take (+ = away
+// from the user), and zero after. The game still gets the wheel as the Joy-Con 2 mouse's.
+float jc2_mouse_take_wheel();
+// Game layer: the mouse buttons pressed since the last take (MouseButton bits: Forward 3, Back 4 ...), and zero after.
+uint32_t jc2_mouse_take_presses();
+// Game layer: the buttons in `mask` (MouseButton bits) do not reach the game while set; jc2_mouse_take_presses still sees them (Fortune's
+// Weave's combat forecast takes Back / Forward for itself: the game's own Back opens its mouse help). 0 lets every button through. A held
+// left or right button is not passed on as the Joy-Con 2's npad R / ZR either (play mode reads the mask with jc2_mouse_held_buttons).
+void jc2_mouse_hold_buttons(uint32_t mask);
+uint32_t jc2_mouse_held_buttons();
+// Game layer: pad buttons (hid::btn bits) pressed for the game on top of the pad's and the keys' (Fortune's Weave's world map: a right
+// click presses the button that pins a place). Like the layer stick they are the Joy-Con 2's own, so they do not lift the mouse. Play
+// mode reads them with jc2_mouse_layer_buttons_get.
+void jc2_mouse_layer_buttons(uint64_t buttons);
+uint64_t jc2_mouse_layer_buttons_get();
+// Game layer, a screen the game drives with the right stick only (Fortune's Weave's combat forecast): the right stick the game also gets,
+// -1..1 (+ = right and up), added to the pad's and the keys'. It is the Joy-Con 2's own stick, so it does not lift the mouse. Play mode
+// reads it with jc2_mouse_layer_stick_get.
+void jc2_mouse_layer_stick(float x, float y);
+void jc2_mouse_layer_stick_get(float* x, float* y);
 // Game layer: the thing under the pointer is not the game's selection yet (a menu entry or a map cell it is steering to). While set, play
 // mode keeps a new click back and presses it once this clears (at most 600 ms later), so the click picks what is under the pointer.
 void jc2_mouse_defer_clicks(bool defer);

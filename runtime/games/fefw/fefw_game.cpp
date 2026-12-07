@@ -100,24 +100,40 @@ void install_all(uint64_t base, play::GameHost* host, const play::Settings& s) {
     mapmouse_install(base);
     menumouse_install(base);
     uipanes_install(base);
+    camlook_install(base, host);
     prompts_install(host);
 }
 void remove_all() {
     prompts_remove();
     play_remove();
 }
+uint32_t g_presses = 0;       // the mouse buttons pressed since last frame (hid::jc2_mouse_take_presses), for the map and the menus
+uint32_t g_held = 0;          // the buttons last handed to hid::jc2_mouse_hold_buttons
+uint64_t g_layer = 0;         // the pad buttons last handed to hid::jc2_mouse_layer_buttons
+
 void frame_all(bool, double, play::GameFrame*) {
     prompts_frame();
+    cursor_frame();
     mouse_frame();
+    g_presses = hid::jc2_mouse_take_presses();
     // The map cursor and the menus follow the Windows pointer while they have it: the PC mouse's motion does not reach the game, and the
     // mouse is not captured (still free a few seconds after, so a dialogue between two menus does not capture and free it again).
     const bool map_pointer = mapmouse_frame();
     const bool menu_pointer = menumouse_frame(map_pointer);
+    const uint32_t held = mapmouse_held_buttons() | menumouse_held_buttons();
+    if (held != g_held) hid::jc2_mouse_hold_buttons(held);
+    g_held = held;
+    const uint64_t layer = mapmouse_layer_buttons() | menumouse_layer_buttons();
+    if (layer != g_layer) hid::jc2_mouse_layer_buttons(layer);
+    g_layer = layer;
     static std::chrono::steady_clock::time_point last_pointing{};
     const auto now = std::chrono::steady_clock::now();
     if (map_pointer || menu_pointer) last_pointing = now;
-    hid::jc2_mouse_request(map_pointer || menu_pointer || now - last_pointing < std::chrono::seconds(3));
-    hid::jc2_mouse_hold_motion(map_pointer || menu_pointer);
+    const bool pointing = map_pointer || menu_pointer || now - last_pointing < std::chrono::seconds(3);
+    hid::jc2_mouse_request(pointing);
+    // in the bases and dungeons the mouse turns the camera itself (fefw_camlook.cpp), so the game's own mouse stick gets no motion either
+    const bool look = camlook_frame(pointing);
+    hid::jc2_mouse_hold_motion(map_pointer || menu_pointer || look);
     hid::jc2_mouse_defer_clicks((map_pointer && mapmouse_pending()) || (menu_pointer && menumouse_pending()));
     uipanes_frame();
 }
@@ -147,6 +163,8 @@ const play::GamePlay& game_play() {
 }
 
 }  // namespace
+
+uint32_t mouse_presses() { return g_presses; }
 
 const game::Info& full_info() {
     static const game::Info info = [] {

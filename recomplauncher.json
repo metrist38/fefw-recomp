@@ -709,6 +709,30 @@
                     }
                 }
             ]
+        },
+        {
+            "id": "mouse_style",
+            "label": "Mouse style",
+            "help": "PC mouse: the pointer stays visible, the map cursor goes where you point, menus select what you point at and the wheel steps through lists. The game's Joy-Con 2 mouse: moving the mouse works like a stick.",
+            "group": "Controls",
+            "advanced": true,
+            "defaults": {
+                "fefw/mouse_style": "pc"
+            },
+            "choices": [
+                {
+                    "label": "PC mouse (point and click)",
+                    "set": {
+                        "fefw/mouse_style": "pc"
+                    }
+                },
+                {
+                    "label": "The game's Joy-Con 2 mouse",
+                    "set": {
+                        "fefw/mouse_style": "game"
+                    }
+                }
+            ]
         }
     ]
 }

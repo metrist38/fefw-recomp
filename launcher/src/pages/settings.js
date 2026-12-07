@@ -313,6 +313,13 @@ const TABS = [
         fields: [
           { id: 'jc2_mouse', type: 'select', label: 'settings.jc2Mouse.label', sec: 'input', key: 'jc2_mouse', def: 'auto',
             options: [['auto', 'settings.jc2Mouse.auto'], ['on', 'settings.jc2Mouse.on'], ['off', 'settings.jc2Mouse.off']], hint: 'settings.jc2Mouse.hint' },
+          // [fefw] mouse_style: point and click with the Windows pointer (pc), or the game's own Joy-Con 2 mouse controls (game).
+          { id: 'mouse_style', type: 'select', label: 'settings.mouseStyle.label', sec: 'fefw', key: 'mouse_style', def: 'pc',
+            options: [['pc', 'settings.mouseStyle.pc'], ['game', 'settings.mouseStyle.game']], hint: 'settings.mouseStyle.hint',
+            lockedIf: (m) => m.jc2_mouse === 'off' },
+          // [fefw] menu_pointer_commands: the battle command menu follows the pointer too (off: the wheel only).
+          { id: 'menu_pointer_commands', type: 'toggle', label: 'settings.menuPointerCommands.label', sec: 'fefw', key: 'menu_pointer_commands',
+            def: '0', hint: 'settings.menuPointerCommands.hint', lockedIf: (m) => m.jc2_mouse === 'off' || m.mouse_style === 'game' },
         ],
       },
     ],

@@ -61,6 +61,10 @@ bool set_relative_mouse(bool on);
 bool relative_mouse();
 void set_cursor_visible(bool on);             // the OS cursor over the window (not in relative mode, which hides it); no-op without a window
 void warp_mouse(float x, float y);            // puts the OS cursor at window pixel (x, y) (client area); no-op without a window
+// The OS cursor's picture over the window: `count` square straight-alpha RGBA8 images (rows top down, sizes[i] pixels a side), the
+// first for 100 % display scale and the others alternates SDL picks from for higher scales; the hot spot (hot_x, hot_y) is in the
+// first image's pixels. The pixels are copied. count 0 puts back the system arrow. Main thread; set_cursor_visible keeps it.
+bool set_cursor_images(const uint8_t* const* rgba, const int* sizes, int count, int hot_x, int hot_y);
 // SDL text input on the window (input::EventType::Text events, the IME): off unless something takes typing (the overlay's on-screen
 // keyboard). Main thread; cheap when nothing changes.
 void set_text_input(bool on);

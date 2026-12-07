@@ -147,9 +147,12 @@ public:
         hid::NpadInput& n = out.npad[0];
         n.connected = true;
         n.style = hid::NpadStyle::FullKey;
-        n.buttons = pf.buttons | kb.buttons | jc2_buttons_.load(std::memory_order_relaxed);
+        // ... and a game layer's (hid::jc2_mouse_layer_buttons: Fortune's Weave's world map pin by right click)
+        n.buttons = pf.buttons | kb.buttons | jc2_buttons_.load(std::memory_order_relaxed) | hid::jc2_mouse_layer_buttons_get();
         n.left = combine(pf.left, kb.lx, kb.ly);
-        n.right = combine(pf.right, kb.rx, kb.ry);
+        float lrx = 0, lry = 0;   // a game layer's right stick (hid::jc2_mouse_layer_stick: the forecast's weapon / art switch by mouse)
+        hid::jc2_mouse_layer_stick_get(&lrx, &lry);
+        n.right = combine(pf.right, kb.rx + lrx, kb.ry + lry);
         n.six_axis = pf.six;
         {   // the pad's orientation (the game's pointer scheme reads it): integrated from the gyro, held level by the accelerometer
             const uint64_t t = FrameLimiter::now_ns();
@@ -1137,6 +1140,8 @@ int update_hook(::Ctx*, uint64_t, void*) {
             if (focused && inside) {
                 hm.dx = st.jc2_dx * k;
                 hm.dy = st.jc2_dy * k;
+                hm.raw_dx = st.jc2_dx;
+                hm.raw_dy = st.jc2_dy;
                 hm.wake = std::sqrt(st.jc2_dx * st.jc2_dx + st.jc2_dy * st.jc2_dy);
             }
             hm.buttons = overlay_visible ? 0u : st.jc2_buttons;
@@ -1180,7 +1185,12 @@ int update_hook(::Ctx*, uint64_t, void*) {
             if (engaged && focused) {
                 constexpr uint32_t kBits[2] = {1u << 0, 1u << 1};
                 const uint64_t kNpad[2] = {hid::btn(hid::kBtnR), hid::btn(hid::kBtnZR)};
+                const uint32_t held = hid::jc2_mouse_held_buttons();     // a game layer takes the button for itself (hid::jc2_mouse_hold_buttons)
                 for (int i = 0; i < 2; ++i) {
+                    if (held & kBits[i]) {
+                        st.jc2_click_until[i] = 0;
+                        continue;
+                    }
                     if (hm.presses & kBits[i]) st.jc2_click_until[i] = std::max(st.jc2_click_until[i], now + 50 * kMs);
                     if ((hm.buttons & kBits[i]) || now < st.jc2_click_until[i]) clicks |= kNpad[i];
                 }

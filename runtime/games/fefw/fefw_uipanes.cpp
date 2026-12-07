@@ -61,8 +61,9 @@ void note(uint64_t pane, bool window) {
     e.rh = size[1];
     e.w = size[0] * std::fabs(m[0]);
     e.h = size[1] * std::fabs(m[5]);
-    e.x = m[3];
-    e.y = m[7];
+    const float off_x = pane_origin_offset(pane, size[0], false), off_y = pane_origin_offset(pane, size[1], true);
+    e.x = m[3] + m[0] * off_x + m[1] * off_y;   // the centre, not the origin (pane_origin_offset)
+    e.y = m[7] + m[4] * off_x + m[5] * off_y;
     State& s = st();
     std::lock_guard<std::mutex> lk(s.mu);
     if (s.frame.size() < 4096) s.frame.push_back(e);
