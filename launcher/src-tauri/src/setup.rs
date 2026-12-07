@@ -130,6 +130,13 @@ impl Paths {
     fn prepare_file(&self, name: &str) -> PathBuf {
         self.spirv().parent().map(|d| d.join(name)).unwrap_or_else(|| self.spirv().join(name))
     }
+    /// The folder Set up's stamps beside the shaders are relative to: the run folder in the release package, else the checkout.
+    fn stamp_base(&self) -> PathBuf {
+        match &self.package {
+            Some(_) => self.game_dir.clone(),
+            None => self.repo.clone(),
+        }
+    }
     fn shader_stamp(&self) -> PathBuf {
         match &self.package {
             Some(_) => self.in_game(&["shader_cache", "setup.json"]),
@@ -547,7 +554,8 @@ fn exefs_ok(p: &Paths) -> bool {
     let stamp = fs::read_to_string(dir.join("source.txt")).unwrap_or_default();
     MODULES.iter().all(|m| dir.join(m).is_file())
         && nso_flags(&dir.join("main")).is_some_and(|f| f & 0x87 == 0)
-        && stamp.lines().next().map(|l| l.trim()) == Some(crate::dump::fwd(&p.exefs).as_str())
+        // prepare_exefs.py records the dump's exefs as it was given (Set up runs it in the checkout)
+        && stamp.lines().next().is_some_and(|l| crate::dump::same_place(l, &p.exefs, &p.repo))
 }
 
 /// The processor target (cpu.rs: "fma" or "compat") the libraries in `libs` were compiled for, kept beside them by the lift step. A
@@ -581,7 +589,7 @@ fn shaders_ok(p: &Paths) -> bool {
     p.spirv().join("results.tsv").is_file()
         && v["complete"].as_bool() == Some(true)
         && v["translator_version"].as_u64() == Some(SHADER_TRANSLATOR_VERSION as u64)
-        && v["romfs"].as_str() == Some(crate::dump::fwd(&p.romfs).as_str())
+        && v["romfs"].as_str().is_some_and(|r| crate::dump::same_place(r, &p.romfs, &p.stamp_base()))
         && v["no_float64"].as_bool().unwrap_or(false) == no_float64()
 }
 
@@ -997,15 +1005,32 @@ fn file_stamp(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// What the shader corpus was extracted from; a corpus whose marker differs is extracted again.
+/// What the shader corpus was extracted from; a corpus whose marker differs is extracted again (corpus_current).
 fn corpus_marker(p: &Paths) -> serde_json::Value {
     serde_json::json!({
         "translator_version": SHADER_TRANSLATOR_VERSION,
-        "romfs": crate::dump::fwd(&p.romfs),
-        "exefs": crate::dump::fwd(&p.plain_exefs()),
+        "romfs": crate::dump::stamp_path(&p.romfs, &p.stamp_base()),
+        "exefs": crate::dump::stamp_path(&p.plain_exefs(), &p.stamp_base()),
         "main": file_stamp(&p.plain_exefs().join("main")),
         "extractor": file_stamp(&p.extractor()),
     })
+}
+
+/// Whether a corpus marker matches what corpus_marker says now. Its romfs and exefs only have to name the same places: relative (as
+/// stamp_path writes them) or absolute (as older launchers did), so a moved folder keeps its corpus.
+fn corpus_current(have: &serde_json::Value, p: &Paths) -> bool {
+    let want = corpus_marker(p);
+    let (Some(have), Some(want)) = (have.as_object(), want.as_object()) else { return false };
+    let place = |key: &str| match key {
+        "romfs" => Some(p.romfs.clone()),
+        "exefs" => Some(p.plain_exefs()),
+        _ => None,
+    };
+    have.len() == want.len()
+        && want.iter().all(|(k, v)| match place(k) {
+            Some(w) => have.get(k).and_then(|h| h.as_str()).is_some_and(|h| crate::dump::same_place(h, &w, &p.stamp_base())),
+            None => have.get(k) == Some(v),
+        })
 }
 
 /// Blocks the harness set aside because they crashed the translator (status "crash" in results.tsv).
@@ -1027,7 +1052,7 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
     let marker = p.corpus().join("setup-corpus.json");
     let want = corpus_marker(p);
     let have: serde_json::Value = serde_json::from_str(&fs::read_to_string(&marker).unwrap_or_default()).unwrap_or_default();
-    if have == want && p.corpus().join("unique.tsv").is_file() {
+    if corpus_current(&have, p) && p.corpus().join("unique.tsv").is_file() {
         r.log(vec![format!("Reusing the shaders found earlier in {}", crate::dump::fwd(&p.corpus()))]);
     } else {
         let _ = fs::remove_file(&marker);
@@ -1092,7 +1117,7 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
             crate::dump::fwd(&p.spirv().join("results.tsv"))
         )]);
     }
-    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::fwd(&p.romfs), "crashed": crashed, "no_float64": lower64 });
+    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::stamp_path(&p.romfs, &p.stamp_base()), "crashed": crashed, "no_float64": lower64 });
     fs::write(p.shader_stamp(), stamp.to_string()).map_err(|e| e.to_string())?;
     // the corpus is only the extractor's output for the translator: several GB the game never reads
     let _ = fs::remove_dir_all(p.corpus());
@@ -1417,6 +1442,125 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A release-package layout in `root/<name>`: the run folder holds the dump (`dump/`) as well, as in a portable install.
+    fn portable_package(name: &str) -> (PathBuf, Paths) {
+        let root = std::env::temp_dir().join(format!("fefw-stamps-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let game = root.join("FEFW");
+        let p = Paths {
+            repo: game.clone(),
+            exefs: game.join("dump").join("exefs"),
+            romfs: game.join("dump").join("romfs"),
+            dlc: None,
+            game_dir: game.clone(),
+            package: Some(game.join("tools")),
+            lang: String::new(),
+            skip_update_check: false,
+        };
+        fs::create_dir_all(p.spirv()).unwrap();
+        fs::write(p.spirv().join("results.tsv"), "h\n").unwrap();
+        (root, p)
+    }
+
+    fn shader_stamp_with(p: &Paths, romfs: &str) {
+        let stamp = serde_json::json!({
+            "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": romfs, "crashed": 0, "no_float64": no_float64(),
+        });
+        fs::write(p.shader_stamp(), stamp.to_string()).unwrap();
+    }
+
+    /// `p` with its run folder (and the dump in it) moved to `root/<to>`.
+    fn moved(root: &Path, p: &Paths, to: &str) -> Paths {
+        let game = root.join(to);
+        fs::rename(&p.game_dir, &game).unwrap();
+        Paths {
+            repo: game.clone(),
+            exefs: game.join("dump").join("exefs"),
+            romfs: game.join("dump").join("romfs"),
+            game_dir: game.clone(),
+            package: Some(game.join("tools")),
+            ..p.clone()
+        }
+    }
+
+    #[test]
+    fn the_shader_stamp_survives_a_moved_folder() {
+        let (root, p) = portable_package("shaders");
+        assert_eq!(crate::dump::stamp_path(&p.romfs, &p.stamp_base()), "./dump/romfs");
+        shader_stamp_with(&p, "./dump/romfs");
+        assert!(shaders_ok(&p));
+        let p = moved(&root, &p, "Moved");
+        assert!(shaders_ok(&p), "a relative stamp follows the folder");
+
+        // an absolute stamp of an older launcher counts while it names the romfs
+        shader_stamp_with(&p, &crate::dump::fwd(&p.romfs));
+        assert!(shaders_ok(&p));
+        let p = moved(&root, &p, "Moved again");
+        assert!(!shaders_ok(&p), "the old place is not this romfs");
+        shader_stamp_with(&p, "./other/romfs");
+        assert!(!shaders_ok(&p));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_corpus_marker_survives_a_moved_folder() {
+        let (root, p) = portable_package("corpus");
+        let marker = corpus_marker(&p);
+        assert_eq!(marker["romfs"], "./dump/romfs");
+        assert_eq!(marker["exefs"], "./exefs");
+        assert!(corpus_current(&marker, &p));
+        let p = moved(&root, &p, "Moved");
+        assert!(corpus_current(&marker, &p));
+
+        // older launchers wrote absolute paths
+        let mut old = marker.clone();
+        old["romfs"] = crate::dump::fwd(&p.romfs).into();
+        old["exefs"] = crate::dump::fwd(&p.plain_exefs()).into();
+        assert!(corpus_current(&old, &p));
+        let mut other = marker.clone();
+        other["romfs"] = "./elsewhere/romfs".into();
+        assert!(!corpus_current(&other, &p));
+        let mut newer = marker.clone();
+        newer["translator_version"] = (SHADER_TRANSLATOR_VERSION + 1).into();
+        assert!(!corpus_current(&newer, &p));
+        let mut extra = marker.clone();
+        extra["more"] = serde_json::json!(1);
+        assert!(!corpus_current(&extra, &p));
+        assert!(!corpus_current(&serde_json::Value::Null, &p));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_exefs_copy_is_current_for_its_dump_in_either_spelling() {
+        let root = std::env::temp_dir().join(format!("fefw-exefs-stamp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p = Paths {
+            repo: root.clone(),
+            exefs: root.join("dump").join("exefs"),
+            romfs: root.join("dump").join("romfs"),
+            dlc: None,
+            game_dir: root.join("play"),
+            package: None,
+            lang: String::new(),
+            skip_update_check: false,
+        };
+        let dir = p.plain_exefs();
+        fs::create_dir_all(&dir).unwrap();
+        for m in MODULES {
+            fs::write(dir.join(m), b"NSO0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        }
+        for (stamp, ok) in [
+            (crate::dump::fwd(&p.exefs), true),
+            (p.exefs.to_string_lossy().replace('/', "\\"), true),
+            ("dump/exefs".to_string(), true), // relative: against the checkout, where Set up runs prepare_exefs.py
+            (crate::dump::fwd(&root.join("other").join("exefs")), false),
+        ] {
+            fs::write(dir.join("source.txt"), format!("{stamp}\nDB00\n")).unwrap();
+            assert_eq!(exefs_ok(&p), ok, "{stamp}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn progress_lines() {

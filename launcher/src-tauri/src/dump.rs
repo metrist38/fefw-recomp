@@ -59,6 +59,82 @@ pub fn game_path(p: &Path) -> String {
     }
 }
 
+/// The parts of a path written with `/` (a value from fefw.ini or a stamp, or a host path), for comparing places: `.` and empty
+/// parts dropped, `..` applied, and on Windows in lower case (its file systems ignore case). On Linux Wine's `Z:` drive is the host's
+/// `/`. The first part is `/` for a rooted path; `\\server\share` keeps its `//`.
+fn parts(s: &str) -> Vec<String> {
+    let raw = spelled_parts(s);
+    if cfg!(windows) {
+        raw.into_iter().map(|p| p.to_lowercase()).collect()
+    } else {
+        raw
+    }
+}
+
+/// `parts` with the case as written.
+fn spelled_parts(s: &str) -> Vec<String> {
+    let mut s = s.trim().replace('\\', "/");
+    if !cfg!(windows) && (s.starts_with("Z:/") || s.starts_with("z:/")) {
+        s.replace_range(..2, "");
+    }
+    let mut out: Vec<String> = Vec::new();
+    if s.starts_with("//") {
+        out.push("//".into());
+    } else if s.starts_with('/') {
+        out.push("/".into());
+    }
+    for part in s.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if out.last().is_some_and(|l| l != ".." && l != "/" && l != "//" && !l.ends_with(':')) => {
+                out.pop();
+            }
+            _ => out.push(part.to_string()),
+        }
+    }
+    out
+}
+
+/// Whether a value names a place on its own: rooted (`/x`, `//server`) or on a drive (`C:/x`, `C:x`). Anything else is relative to
+/// the folder the game starts in.
+fn is_rooted(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    b.first().is_some_and(|c| *c == b'/' || *c == b'\\') || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
+}
+
+/// `p` as `./sub/path` when it is inside `base` (`.` for `base` itself), else None.
+fn relative_to(p: &Path, base: &Path) -> Option<String> {
+    let (pp, bp) = (parts(&fwd(p)), parts(&fwd(base)));
+    if !is_rooted(&fwd(p)) || !is_rooted(&fwd(base)) || pp.len() < bp.len() || pp[..bp.len()] != bp[..] {
+        return None;
+    }
+    let below = &spelled_parts(&fwd(p))[bp.len()..];
+    Some(if below.is_empty() { ".".into() } else { format!("./{}", below.join("/")) })
+}
+
+/// A path as fefw.ini holds it. Inside `base` (the run folder, where fefw.exe starts and finds fefw.ini, and against which it reads a
+/// relative path) it is `./sub/path`, so the whole folder can be moved; anywhere else it is `game_path`.
+pub fn portable_path(p: &Path, base: &Path) -> String {
+    relative_to(p, base).unwrap_or_else(|| game_path(p))
+}
+
+/// A path as a stamp of Set up's (shader_cache/setup.json, the corpus marker) records it: relative to `base`, the folder the stamp
+/// belongs to, when it is inside it, so moving that folder keeps the stamp current; anywhere else the host path (`fwd`).
+pub fn stamp_path(p: &Path, base: &Path) -> String {
+    relative_to(p, base).unwrap_or_else(|| fwd(p))
+}
+
+/// Whether `value` (from fefw.ini or a stamp) names the place `want`: a relative value is read against `base`, as the game reads it,
+/// and an absolute one, as older launchers wrote, still counts while it points at the same place. Slashes, and on Windows case, do
+/// not matter.
+pub fn same_place(value: &str, want: &Path, base: &Path) -> bool {
+    if value.trim().is_empty() {
+        return false;
+    }
+    let have = if is_rooted(value) { parts(value) } else { parts(&format!("{}/{}", fwd(base), value.trim())) };
+    have == parts(&fwd(want))
+}
+
 /// The builds of main the recomp supports: `BUILDS = { '<40 hex>': '<version>', ... }` in recomp/games/fefw/config.py.
 pub fn supported_builds(repo: &Path) -> Vec<(String, String)> {
     let text = fs::read_to_string(repo.join("recomp").join("games").join("fefw").join("config.py")).unwrap_or_default();
@@ -211,6 +287,55 @@ mod tests {
             assert_eq!(game_path(Path::new(r"C:\games\fefw\exefs")), "C:/games/fefw/exefs");
         } else {
             assert_eq!(game_path(Path::new("/home/deck/fefw/exefs")), "Z:/home/deck/fefw/exefs");
+        }
+    }
+
+    #[test]
+    fn paths_inside_the_run_folder_are_written_relative() {
+        let (base, inside, outside) = if cfg!(windows) {
+            (r"C:\Games\FEFW", r"C:\Games\FEFW\shader_cache\spirv", r"D:\dumps\romfs")
+        } else {
+            ("/home/deck/FEFW", "/home/deck/FEFW/shader_cache/spirv", "/mnt/dumps/romfs")
+        };
+        let base = Path::new(base);
+        assert_eq!(portable_path(Path::new(inside), base), "./shader_cache/spirv");
+        assert_eq!(stamp_path(Path::new(inside), base), "./shader_cache/spirv");
+        assert_eq!(portable_path(base, base), ".");
+        assert_eq!(portable_path(Path::new(outside), base), game_path(Path::new(outside)));
+        assert_eq!(stamp_path(Path::new(outside), base), fwd(Path::new(outside)));
+        // a sibling whose name starts with the folder's is outside it
+        let sibling = format!("{}2/exefs", fwd(base));
+        assert_eq!(portable_path(Path::new(&sibling), base), game_path(Path::new(&sibling)));
+        // a relative path stays as it is
+        assert_eq!(portable_path(Path::new("save"), base), "save");
+    }
+
+    #[test]
+    fn a_value_names_its_place_relative_or_absolute() {
+        let (base, want) = if cfg!(windows) {
+            (Path::new(r"C:\Games\FEFW"), Path::new(r"C:\Games\FEFW\exefs"))
+        } else {
+            (Path::new("/home/deck/FEFW"), Path::new("/home/deck/FEFW/exefs"))
+        };
+        for v in ["./exefs", "exefs", "./exefs/", ".\\exefs", "./x/../exefs"] {
+            assert!(same_place(v, want, base), "{v}");
+        }
+        // as older launchers wrote it
+        assert!(same_place(&game_path(want), want, base));
+        assert!(same_place(&fwd(want), want, base));
+        assert!(!same_place("./romfs", want, base));
+        assert!(!same_place("", want, base));
+        // the same folder after a move: the relative value follows it, an absolute one still names the old place
+        let moved = base.parent().unwrap().join("Moved");
+        assert!(same_place("./exefs", &moved.join("exefs"), &moved));
+        assert!(!same_place(&game_path(want), &moved.join("exefs"), &moved));
+        if cfg!(windows) {
+            assert!(same_place(r"c:\games\fefw\EXEFS", want, base), "Windows ignores case");
+            assert!(same_place("C:/Games/FEFW/exefs", want, base));
+        } else {
+            assert!(same_place("Z:/home/deck/FEFW/exefs", want, base));
+            assert!(same_place("z:\\home\\deck\\FEFW\\exefs", want, base));
+            assert!(!same_place("/home/deck/fefw/exefs", want, base), "Linux file names keep their case");
         }
     }
 
