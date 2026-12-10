@@ -577,8 +577,28 @@ pub(crate) fn fatal_message(text: &str) -> String {
     body.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(windows)]
 pub fn open_with_shell(path: &Path) -> Result<(), String> {
-    let mut c = Command::new(if cfg!(windows) { "explorer.exe" } else { "xdg-open" });
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: isize, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+    }
+    // ShellExecute, not explorer.exe: folders open in the default file manager, files and links in their default program
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    // SW_SHOWNORMAL; a result of 32 or less is an error code
+    let r = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+    if r > 32 {
+        Ok(())
+    } else {
+        Err(format!("Could not open {}: {}", path.display(), std::io::Error::last_os_error()))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_with_shell(path: &Path) -> Result<(), String> {
+    let mut c = Command::new("xdg-open");
     crate::setup::host_env(&mut c);
     c.arg(path).spawn().map(|_| ()).map_err(|e| format!("Could not open {}: {}", path.display(), e))
 }
