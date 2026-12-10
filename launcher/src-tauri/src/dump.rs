@@ -102,37 +102,60 @@ fn is_rooted(s: &str) -> bool {
     b.first().is_some_and(|c| *c == b'/' || *c == b'\\') || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
 }
 
-/// `p` as `./sub/path` when it is inside `base` (`.` for `base` itself), else None.
+/// `p` with `/`, a relative path read against the launcher's working directory (as the launcher itself opens it, e.g. a dump given
+/// as `--prepare --game ./dump`).
+fn absolute(p: &Path) -> String {
+    let s = fwd(p);
+    if is_rooted(&s) {
+        return s;
+    }
+    std::env::current_dir().map(|d| fwd(&d.join(p))).unwrap_or(s)
+}
+
+/// Whether a path has a `..` part. Shortening it lexically would be wrong where the folder before the `..` is a link (Linux): the
+/// file system goes up from the link's target, not from the link.
+fn has_parent_part(s: &str) -> bool {
+    s.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// `p` as `./sub/path` when it is inside `base` (`.` for `base` itself), else None. Both are made absolute first. A path with a `..`
+/// part is never shortened (has_parent_part).
 fn relative_to(p: &Path, base: &Path) -> Option<String> {
-    let (pp, bp) = (parts(&fwd(p)), parts(&fwd(base)));
-    if !is_rooted(&fwd(p)) || !is_rooted(&fwd(base)) || pp.len() < bp.len() || pp[..bp.len()] != bp[..] {
+    let (ps, bs) = (absolute(p), absolute(base));
+    if has_parent_part(&ps) || has_parent_part(&bs) || !is_rooted(&ps) || !is_rooted(&bs) {
         return None;
     }
-    let below = &spelled_parts(&fwd(p))[bp.len()..];
+    let (pp, bp) = (parts(&ps), parts(&bs));
+    if pp.len() < bp.len() || pp[..bp.len()] != bp[..] {
+        return None;
+    }
+    let below = &spelled_parts(&ps)[bp.len()..];
     Some(if below.is_empty() { ".".into() } else { format!("./{}", below.join("/")) })
 }
 
 /// A path as fefw.ini holds it. Inside `base` (the run folder, where fefw.exe starts and finds fefw.ini, and against which it reads a
-/// relative path) it is `./sub/path`, so the whole folder can be moved; anywhere else it is `game_path`.
+/// relative path) it is `./sub/path`, so the whole folder can be moved; anywhere else it is `game_path` of the absolute path (the
+/// game starts in the run folder, not in the launcher's working directory).
 pub fn portable_path(p: &Path, base: &Path) -> String {
-    relative_to(p, base).unwrap_or_else(|| game_path(p))
+    relative_to(p, base).unwrap_or_else(|| game_path(Path::new(&absolute(p))))
 }
 
 /// A path as a stamp of Set up's (shader_cache/setup.json, the corpus marker) records it: relative to `base`, the folder the stamp
-/// belongs to, when it is inside it, so moving that folder keeps the stamp current; anywhere else the host path (`fwd`).
+/// belongs to, when it is inside it, so moving that folder keeps the stamp current; anywhere else the absolute host path.
 pub fn stamp_path(p: &Path, base: &Path) -> String {
-    relative_to(p, base).unwrap_or_else(|| fwd(p))
+    relative_to(p, base).unwrap_or_else(|| absolute(p))
 }
 
 /// Whether `value` (from fefw.ini or a stamp) names the place `want`: a relative value is read against `base`, as the game reads it,
 /// and an absolute one, as older launchers wrote, still counts while it points at the same place. Slashes, and on Windows case, do
-/// not matter.
+/// not matter. A relative `want` or `base` (a dump or run folder given relative on the command line) is read against the launcher's
+/// working directory, as the launcher opens it.
 pub fn same_place(value: &str, want: &Path, base: &Path) -> bool {
     if value.trim().is_empty() {
         return false;
     }
-    let have = if is_rooted(value) { parts(value) } else { parts(&format!("{}/{}", fwd(base), value.trim())) };
-    have == parts(&fwd(want))
+    let have = if is_rooted(value) { parts(value) } else { parts(&format!("{}/{}", absolute(base), value.trim())) };
+    have == parts(&absolute(want))
 }
 
 /// The builds of main the recomp supports: `BUILDS = { '<40 hex>': '<version>', ... }` in recomp/games/fefw/config.py.
@@ -306,8 +329,47 @@ mod tests {
         // a sibling whose name starts with the folder's is outside it
         let sibling = format!("{}2/exefs", fwd(base));
         assert_eq!(portable_path(Path::new(&sibling), base), game_path(Path::new(&sibling)));
-        // a relative path stays as it is
-        assert_eq!(portable_path(Path::new("save"), base), "save");
+        // a relative path is the launcher's working directory's: written absolute, since the game starts in the run folder
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(portable_path(Path::new("dump/romfs"), base), game_path(&cwd.join("dump").join("romfs")));
+        assert_eq!(stamp_path(Path::new("dump/romfs"), base), fwd(&cwd.join("dump").join("romfs")));
+        // and shortened when the run folder is given relative too (`--prepare --game ./dump` from the install folder)
+        assert_eq!(portable_path(Path::new("./FEFW/dump/romfs"), Path::new("./FEFW")), "./dump/romfs");
+        assert_eq!(stamp_path(&cwd.join("FEFW").join("dump"), Path::new("FEFW")), "./dump");
+    }
+
+    #[test]
+    fn a_path_through_dot_dot_is_never_shortened() {
+        // /games/FEFW/link/../dump is not /games/FEFW/dump when `link` is a symbolic link: the path is kept as it was given
+        let (base, through) = if cfg!(windows) {
+            (r"C:\games\FEFW", r"C:\games\FEFW\link\..\dump\romfs")
+        } else {
+            ("/games/FEFW", "/games/FEFW/link/../dump/romfs")
+        };
+        let (base, through) = (Path::new(base), Path::new(through));
+        assert_eq!(portable_path(through, base), game_path(through));
+        assert_eq!(stamp_path(through, base), fwd(through));
+        assert!(portable_path(through, base).contains("/../"));
+        // a run folder given with `..` is not shortened against either
+        let base_through = base.join("x").join("..");
+        assert_eq!(portable_path(&base.join("exefs"), &base_through), game_path(&base.join("exefs")));
+        // the stamp written that way still names its place
+        assert!(same_place(&stamp_path(through, base), through, base));
+    }
+
+    #[test]
+    fn a_relative_place_is_read_against_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let base = cwd.join("FEFW");
+        // the stamp of a dump given as ./dump/romfs, by any launcher
+        for value in [stamp_path(Path::new("./dump/romfs"), &base), fwd(&cwd.join("dump").join("romfs"))] {
+            assert!(same_place(&value, Path::new("./dump/romfs"), &base), "{value}");
+            assert!(same_place(&value, Path::new("dump/romfs"), &base), "{value}");
+            assert!(!same_place(&value, Path::new("other/romfs"), &base), "{value}");
+        }
+        // a run folder given relative: a relative value is read against it
+        assert!(same_place("./dump/romfs", &cwd.join("FEFW").join("dump").join("romfs"), Path::new("FEFW")));
+        assert!(same_place("./dump/romfs", Path::new("FEFW/dump/romfs"), Path::new("./FEFW")));
     }
 
     #[test]

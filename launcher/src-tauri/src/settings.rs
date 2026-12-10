@@ -342,6 +342,18 @@ mod tests {
     }
 
     #[test]
+    fn a_dump_given_relative_is_written_for_the_run_folder() {
+        // a dump named relative to the launcher's working directory: the game starts in the run folder, so the ini gets the full path
+        let game = tmp("portable-relative-dump");
+        let p = portable_paths(&game, Path::new("./some-dump/romfs"));
+        ensure_play_paths_on(&game, &p, || None).unwrap();
+        let full = std::env::current_dir().unwrap().join("some-dump").join("romfs");
+        assert!(crate::dump::same_place(&fs_value(&game, "fs", "romfs").unwrap(), &full, &game));
+        assert!(play_paths_ok(&game, &p));
+        assert!(play_paths_ok(&game, &Paths { romfs: full, ..p.clone() }));
+    }
+
+    #[test]
     fn a_moved_run_folder_is_still_set_up() {
         let old = tmp("portable-old");
         let new = tmp("portable-new");

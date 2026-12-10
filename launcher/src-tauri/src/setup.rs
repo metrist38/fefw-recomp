@@ -1504,6 +1504,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dump_given_relative_keeps_its_shader_stamp() {
+        // `--prepare --game ./dump` from the install folder: the romfs path stays relative to the launcher's working directory
+        let (root, mut p) = portable_package("relative-dump");
+        p.romfs = PathBuf::from("./dump/romfs");
+        let written = crate::dump::stamp_path(&p.romfs, &p.stamp_base());
+        assert_eq!(written, crate::dump::fwd(&std::env::current_dir().unwrap().join("./dump/romfs")));
+        shader_stamp_with(&p, &written);
+        assert!(shaders_ok(&p), "the launcher accepts the stamp it wrote");
+        assert!(corpus_current(&corpus_marker(&p), &p));
+        // the same dump named absolute, as the Settings page gives it
+        let abs = Paths { romfs: std::env::current_dir().unwrap().join("dump").join("romfs"), ..p.clone() };
+        assert!(shaders_ok(&abs));
+        assert!(corpus_current(&corpus_marker(&p), &abs));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_corpus_marker_survives_a_moved_folder() {
         let (root, p) = portable_package("corpus");
         let marker = corpus_marker(&p);
