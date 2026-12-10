@@ -104,7 +104,16 @@ void jc2_mouse_layer_stick(float x, float y);
 void jc2_mouse_layer_stick_get(float* x, float* y);
 // Game layer: the thing under the pointer is not the game's selection yet (a menu entry or a map cell it is steering to). While set, play
 // mode keeps a new click back and presses it once this clears (at most 600 ms later), so the click picks what is under the pointer.
+// Each call is one game frame's verdict: play mode lets a click it kept back go only after a verdict newer than the click (made with the
+// pointer fed alongside it), so a click right after a move never picks the old selection.
 void jc2_mouse_defer_clicks(bool defer);
 bool jc2_mouse_clicks_deferred();
+uint64_t jc2_mouse_defer_generation();
+// Game layer: drop a click play mode keeps back (the menu it was aimed at closed); play mode takes the request with the next feed.
+void jc2_mouse_cancel_clicks();
+bool jc2_mouse_take_click_cancel();
+// Game layer: lift the mouse off its surface for `ms` milliseconds, also in On mode (where keys and pads do not lift it), so a pad button
+// the layer presses meanwhile reaches the game's menus (Fortune's Weave's tab change by the side buttons, its list switch by the wheel).
+void jc2_mouse_lift(uint32_t ms);
 
 }  // namespace nxrt::hid

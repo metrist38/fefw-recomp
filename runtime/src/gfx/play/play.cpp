@@ -267,6 +267,7 @@ struct G {
     bool jc2_captured = false;           // play captured the mouse for the Joy-Con 2 mouse (not for a camera)
     uint64_t jc2_click_until[2] = {};    // a click shorter than a frame still reaches the game: left (R), right (ZR) held until then
     uint64_t jc2_click_wait[2] = {};     // a left click the game layer keeps back (hid::jc2_mouse_defer_clicks), at most until then
+    uint64_t jc2_click_gen = 0;          // hid::jc2_mouse_defer_generation when it came: it waits for a newer verdict
     uint64_t jc2_click_released = 0;     // that click, once let go, holds the Joy-Con 2 mouse's left button until then
     uint64_t last_status_ns = 0;
     uint32_t last_display_id = 0;        // stable display id last seen on the main thread (survives list renumbering on unplug)
@@ -1147,15 +1148,22 @@ int update_hook(::Ctx*, uint64_t, void*) {
             hm.buttons = overlay_visible ? 0u : st.jc2_buttons;
             hm.presses = focused && inside ? st.jc2_presses : 0u;
             // A left click the game layer keeps back (hid::jc2_mouse_defer_clicks: what is under the pointer is not the game's selection
-            // yet) is pressed once it lets go, at most 600 ms later; meanwhile neither the mouse's button nor npad R shows it.
+            // yet) is pressed once it lets go, at most 600 ms later; meanwhile neither the mouse's button nor npad R shows it. While the
+            // layer points with the Windows pointer every click waits for its verdict on the pointer fed with the click (the last one
+            // was made before the pointer moved there). A right click or the Back button (the menu's Back), or the layer asking for it
+            // (the menu closed), drops a waiting click, so it never lands on the screen beneath.
+            const bool click_cancel = hid::jc2_mouse_take_click_cancel();
             if (hid::jc2_mouse_engaged() && focused) {
+                const uint64_t gen = hid::jc2_mouse_defer_generation();
                 const bool deferred = hid::jc2_mouse_clicks_deferred();
-                if ((hm.presses & 1u) && deferred) {
+                if (st.jc2_click_wait[0] && (click_cancel || (hm.presses & ((1u << 1) | (1u << 4))))) st.jc2_click_wait[0] = 0;
+                if ((hm.presses & 1u) && (deferred || hid::jc2_mouse_requested())) {
                     st.jc2_click_wait[0] = now + 600 * kMs;
+                    st.jc2_click_gen = gen;
                     hm.presses &= ~1u;
                 }
                 if (st.jc2_click_wait[0]) {
-                    if (!deferred || now >= st.jc2_click_wait[0]) {
+                    if ((gen != st.jc2_click_gen && !deferred) || now >= st.jc2_click_wait[0]) {
                         st.jc2_click_wait[0] = 0;
                         hm.presses |= 1u;
                         st.jc2_click_until[0] = st.jc2_click_released = now + 50 * kMs;

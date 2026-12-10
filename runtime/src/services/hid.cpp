@@ -118,6 +118,9 @@ std::atomic<bool> g_jc2_request{false};
 std::atomic<bool> g_jc2_listed{false};    // the game set up Nmouse and the device is in its handle table
 std::atomic<bool> g_jc2_hold{false};      // jc2_mouse_hold_motion: the host's motion does not reach the game
 std::atomic<bool> g_jc2_defer{false};
+std::atomic<uint64_t> g_jc2_defer_gen{0};       // jc2_mouse_defer_clicks calls (one a game frame)
+std::atomic<bool> g_jc2_cancel{false};          // jc2_mouse_cancel_clicks, until play mode takes it
+std::atomic<uint64_t> g_jc2_lift_until{0};      // jc2_mouse_lift: the mouse is lifted until then (now_ns)
 std::atomic<uint32_t> g_jc2_hold_buttons{0};   // jc2_mouse_hold_buttons: these buttons do not reach the game     // jc2_mouse_defer_clicks: a new left click waits
 std::atomic<bool> g_jc2_active{false};    // last sampled "on its surface"
 std::atomic<float> g_jc2_wake{8.0f};      // [mouse] jc2_wake: raw counts within kWakeWindowNs that put the mouse on its surface
@@ -537,6 +540,9 @@ void sample_nmouse(HidState& s, const InputSnapshot&) {
         s.nm_wake = 0;
     } else if (!fresh) {
         // no feed for a while (the game is loading or stalled): nothing changes hands
+    } else if (t < g_jc2_lift_until.load(std::memory_order_relaxed)) {
+        in_use = false;          // the game layer lifted it for a moment (jc2_mouse_lift), also in On mode
+        s.nm_wake = 0;
     } else if (on_mode) {
         in_use = true;
     } else if (other_used) {
@@ -1434,7 +1440,14 @@ bool jc2_mouse_active() {
 }
 
 void jc2_mouse_hold_motion(bool hold) { services::g_jc2_hold.store(hold, std::memory_order_relaxed); }
-void jc2_mouse_defer_clicks(bool defer) { services::g_jc2_defer.store(defer, std::memory_order_relaxed); }
+void jc2_mouse_defer_clicks(bool defer) {
+    services::g_jc2_defer.store(defer, std::memory_order_relaxed);
+    services::g_jc2_defer_gen.fetch_add(1, std::memory_order_release);
+}
+uint64_t jc2_mouse_defer_generation() { return services::g_jc2_defer_gen.load(std::memory_order_acquire); }
+void jc2_mouse_cancel_clicks() { services::g_jc2_cancel.store(true, std::memory_order_relaxed); }
+bool jc2_mouse_take_click_cancel() { return services::g_jc2_cancel.exchange(false, std::memory_order_relaxed); }
+void jc2_mouse_lift(uint32_t ms) { services::g_jc2_lift_until.store(services::now_ns() + uint64_t{ms} * 1000000ull, std::memory_order_relaxed); }
 void jc2_mouse_hold_buttons(uint32_t mask) { services::g_jc2_hold_buttons.store(mask, std::memory_order_relaxed); }
 uint32_t jc2_mouse_held_buttons() { return services::g_jc2_hold_buttons.load(std::memory_order_relaxed); }
 bool jc2_mouse_clicks_deferred() { return services::g_jc2_defer.load(std::memory_order_relaxed); }

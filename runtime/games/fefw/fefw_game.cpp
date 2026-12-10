@@ -131,10 +131,16 @@ void frame_all(bool, double, play::GameFrame*) {
     if (map_pointer || menu_pointer) last_pointing = now;
     const bool pointing = map_pointer || menu_pointer || now - last_pointing < std::chrono::seconds(3);
     hid::jc2_mouse_request(pointing);
-    // in the bases and dungeons the mouse turns the camera itself (fefw_camlook.cpp), so the game's own mouse stick gets no motion either
-    const bool look = camlook_frame(pointing);
+    // in the bases and dungeons the mouse turns the camera itself (fefw_camlook.cpp), so the game's own mouse stick gets no motion either;
+    // only while the map or a menu really has the pointer, not in the grace after (the camera would go back to the game's own mouse stick)
+    const bool look = camlook_frame(map_pointer || menu_pointer);
     hid::jc2_mouse_hold_motion(map_pointer || menu_pointer || look);
-    hid::jc2_mouse_defer_clicks((map_pointer && mapmouse_pending()) || (menu_pointer && menumouse_pending()));
+    // a click kept back for an entry or a cell is dropped when the map or the menu it was aimed at stops having the pointer
+    static bool was_deferred = false;
+    const bool deferred = (map_pointer && mapmouse_pending()) || (menu_pointer && menumouse_pending());
+    if (was_deferred && !map_pointer && !menu_pointer) hid::jc2_mouse_cancel_clicks();
+    was_deferred = deferred;
+    hid::jc2_mouse_defer_clicks(deferred);
     uipanes_frame();
 }
 

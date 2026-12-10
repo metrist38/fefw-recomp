@@ -60,6 +60,7 @@ struct Pane {
 
 struct State {
     bool on = false, log = false;
+    bool hooked = false;                    // the pane hooks are in (menu_pointer, or one of the mouse's other menu switches)
     float flick = 600.0f;                   // Joy-Con 2 mouse motion of one flick ([fefw] menu_pointer_flick)
     int gap = 4;                            // frames between flicks
     std::mutex mu;
@@ -243,17 +244,20 @@ void menumouse_install(uint64_t base) {
         for (char& ch : b) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         s.list_button = b == "none" ? 0 : hid::btn(b == "x" ? hid::kBtnX : b == "zl" ? hid::kBtnZL : b == "zr" ? hid::kBtnZR : b == "minus" ? hid::kBtnMinus : hid::kBtnY);
     }
-    if (!s.on) return;
+    // the panes are read for the forecast, the Back / Forward buttons and right click Back too, each with a switch of its own
+    if (!s.on && !s.forecast_on && !s.right_back && !s.side_tabs) return;
+    s.hooked = true;
     hook_add_inline(base + kPictureCalc, &hook_picture);
     hook_add_inline(base + kWindowCalc, &hook_window);
-    NXLOG_I(kTag, "menu entries follow the pointer: on (flick %.0f)", static_cast<double>(s.flick));
+    NXLOG_I(kTag, "menu entries follow the pointer: %s (flick %.0f); forecast %d, right click Back %d, side buttons %d", s.on ? "on" : "off",
+            static_cast<double>(s.flick), s.forecast_on ? 1 : 0, s.right_back ? 1 : 0, s.side_tabs ? 1 : 0);
 }
 
 // Main thread, once per presented frame. `map_busy`: the map cursor has the pointer this frame. Returns true while a menu has it (the
 // caller then keeps the mouse uncaptured and holds its motion back).
 bool menumouse_frame(bool map_busy) {
     State& s = st();
-    if (!s.on) return false;
+    if (!s.hooked) return false;
     ++s.frames;
     std::vector<Pane> f;
     {
@@ -265,6 +269,22 @@ bool menumouse_frame(bool map_busy) {
     // the wheel's notches and the buttons pressed since last frame: whole notches become steps while a menu is up, the rest is dropped
     const float notches = hid::jc2_mouse_take_wheel();
     const uint32_t presses = mouse_presses();
+    // Mouse controls Off ([input] jc2_mouse = off): the mouse does nothing in the game, so nothing here either; what was queued or held is let go
+    if (hid::jc2_mouse_mode() == hid::Jc2MouseMode::Off) {
+        if (s.pushing) hid::jc2_mouse_layer_stick(0, 0);
+        s.pushing = false;
+        s.phase = 0;
+        s.fx = s.fy = s.dx_steps = 0;
+        s.fc_acc = 0;
+        s.back_frames = s.tab_frames = 0;
+        s.held_buttons = 0;
+        s.forecast = s.was_forecast = s.dungeon = s.journal = false;
+        s.was_active = false;
+        s.wheel_acc = 0;
+        s.wheel_steps = 0;
+        s.wheel_hold = false;
+        return false;
+    }
     // The combat forecast: the map with the two units' HP panels over it, recognised by the arrows of its attack order ("AttackTurn_Arrow")
     // or, where it draws none (in a dungeon's fights), by the two units' portraits on those panels ("Player_Face" and "Target_Face"):
     // panes no other screen has. There the wheel pushes the right stick up / down and the mouse's Back / Forward buttons push it left /
@@ -328,6 +348,7 @@ bool menumouse_frame(bool map_busy) {
             if (side && s.tab_frames == 0) {
                 const bool back = (side & (1u << 4)) != 0;
                 hid::jc2_mouse_other_input();
+                hid::jc2_mouse_lift(250);    // in On mode too (keys do not lift it there)
                 s.tab_button = hid::btn(back ? hid::kBtnL : hid::kBtnR);
                 s.tab_frames = 6;
                 ++s.tabs;
@@ -385,7 +406,7 @@ bool menumouse_frame(bool map_busy) {
     }
     const MouseInfo mi = mouse_info();
     float u = 0, v = 0;
-    if (map_busy || !mi.valid || !mi.mode || wide_info().active || !mapmouse_pointer(&u, &v)) {
+    if (!s.on || map_busy || !mi.valid || !mi.mode || wide_info().active || !mapmouse_pointer(&u, &v)) {
         s.was_active = false;
         s.wheel_acc = 0;
         s.wheel_steps = 0;
@@ -616,6 +637,7 @@ bool menumouse_frame(bool map_busy) {
                 }
             if (other) {
                 hid::jc2_mouse_other_input();
+                hid::jc2_mouse_lift(250);    // in On mode too (keys do not lift it there)
                 s.tab_button = s.list_button;
                 s.tab_frames = 6;
                 s.list_wait = 30;
