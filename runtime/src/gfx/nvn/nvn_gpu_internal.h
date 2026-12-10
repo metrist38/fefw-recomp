@@ -310,9 +310,10 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer 
 // vkEndCommandBuffer or submit_once preserves e.batched for fallback recovery.
 bool out_record_batched(VkCommandBuffer cb, uint64_t* out_bytes = nullptr);
 void out_commit_batched(uint64_t bytes);
-// Any thread: the CPU will read [addr, +size) (nvnMemoryPool/BufferInvalidateMappedRange; a guard fault calls it too): results held
-// there are copied back now (waiting for the GPU), and later results there go back at the end of their submission.
-void out_fetch(uint64_t addr, uint64_t size, bool by_fault);
+// Any thread: the CPU is about to access [addr, +size) (nvnMemoryPool/BufferInvalidateMappedRange; a guard fault calls it too): results held
+// there are copied back now (waiting for the GPU). When !is_write, later results there go back at the end of their submission for a timed hold;
+// a CPU write fault / OS file write (is_write == true) fetches untouched bytes for correctness without marking pages cpu_read.
+void out_fetch(uint64_t addr, uint64_t size, bool by_fault, bool is_write = false);
 uint64_t out_bytes_total();                                        // bytes copied back so far (statistics)
 void out_reset();                                                  // replay shutdown: drops every entry (guards off)
 

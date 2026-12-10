@@ -1205,10 +1205,12 @@ struct Mirror {
     int64_t st_written = 0, st_copied = 0;   // pages the CPU wrote after a copy, pages copied (summary line)
     uint64_t pool_bytes = 0;
     // compute out (below): pages where a compute result in the copy is newer than the pool, and pages the CPU has read compute results
-    // from (any thread sets them; atomics)
+    // from (under g_out_mu; timed holds in cpu_read_holds so one-time load-screen reads do not permanently disable lazy holding).
     std::unique_ptr<std::atomic<uint64_t>[]> gpu_new, cpu_read;
-    // Number of synchronous CPU guard faults taken on this pool's lazy compute outputs; once >= 2, small (<= 64 KiB) outputs on this pool
-    // are copied back eagerly at out_end_submit instead of stalling the game thread with repeated 10 ms guard faults.
+    std::vector<CpuReadHold> cpu_read_holds;
+    uint32_t cpu_read_next_expire = UINT32_MAX;
+    // Number of synchronous CPU read guard faults taken on this pool's small (<= 64 KiB) lazy compute outputs; once >= 2, small outputs on
+    // this pool are copied back eagerly at out_end_submit instead of stalling the game thread with repeated 10 ms guard faults.
     std::atomic<uint32_t> cpu_faults{0};
 };
 
@@ -2056,19 +2058,48 @@ bool mirror_span_written(uint64_t gpu_address, uint64_t size) {
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
     const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
-    if (!out.ok || !pg || !pg->mirror) return false;
+    if (!out.ok || !pg || !pg->mirror || pg->mirror->watch_only) return false;
     Mirror& m = *pg->mirror;
-    const uint64_t first = (poff + kPageBytes - 1) / kPageBytes, end = (poff + size) / kPageBytes;   // pages wholly inside
-    if (first >= end || end > m.npages) return false;
+    uint64_t first = 0, end = 0;
+    if (!shadow_whole_pages(poff, size, kPageBytes, &first, &end) || end > m.npages) return false;
     const uint32_t now = presents_now();
-    for (uint64_t p = first; p < end; ++p)
-        if (m.hot_until[static_cast<size_t>(p)] > now || mem::ww::page_banned(m.ww, p)) return false;     // per-frame CPU data: leave it untracked
-    if (!arm_in_budget() || !arm_timed(m.ww, first, end - first)) return false;   // not armed: the pages stay invalid and are read from the pool
-    for (uint64_t p = first; p < end; ++p) {
-        m.copied_at[static_cast<size_t>(p)] = now ? now : 1;
-        bit_put(m.want, p, false);
+    if (mem::ww::has_written(m.ww)) absorb_writes(m, now);
+    const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+    const uint64_t base = reinterpret_cast<uint64_t>(m.pg->base);
+    static std::vector<PageRun> runs;
+    plan_rearm_runs(first, end, [&](uint64_t p) {
+        const size_t ci = static_cast<size_t>(p / chunk_pages);
+        return ci < m.chunks.size() && m.chunks[ci].buffer != VK_NULL_HANDLE &&
+               m.hot_until[static_cast<size_t>(p)] <= now && !mem::ww::page_banned(m.ww, p);
+    }, runs);
+    bool any_armed = false;
+    auto mark_run = [&](uint64_t a, uint64_t b) {
+        for (uint64_t p = a; p < b; ++p) {
+            m.copied_at[static_cast<size_t>(p)] = now ? now : 1;
+            bit_put(m.want, p, false);
+            bit_put(m.gpu_inv, p, false);
+        }
+        any_armed = true;
+    };
+    for (const PageRun& run : runs) {
+        if (range_all_valid_inline(m, run.first, run.end - run.first)) {
+            mark_run(run.first, run.end);
+            continue;
+        }
+        if (!arm_in_budget()) break;
+        if (arm_timed(m.ww, run.first, run.end - run.first)) {
+            mark_run(run.first, run.end);
+        } else {
+            // A boundary page may be guarded by an adjacent disjoint OutEntry; trim guarded pages off the ends so the rest still re-arms.
+            uint64_t a = run.first, b = run.end;
+            while (a < b && mem::ww::any_guarded(base + a * kPageBytes, base + (a + 1) * kPageBytes)) ++a;
+            while (b > a && mem::ww::any_guarded(base + (b - 1) * kPageBytes, base + b * kPageBytes)) --b;
+            if ((a != run.first || b != run.end) && a < b && arm_in_budget() && arm_timed(m.ww, a, b - a)) {
+                mark_run(a, b);
+            }
+        }
     }
-    return true;
+    return any_armed;
 }
 
 bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes,
@@ -2620,9 +2651,10 @@ struct OutEntry {
     uint64_t flushed = 0;               // a copy-back is recorded in this submission: the guard goes when it completes
 };
 
-std::mutex g_out_mu;                    // g_out, g_out_mirrors; never held while touching guest memory
+std::mutex g_out_mu;                    // g_out, g_out_mirrors, Mirror::cpu_read*; never held while touching guest memory
 std::vector<OutEntry> g_out;
 std::vector<Mirror*> g_out_mirrors;
+uint32_t g_cpu_read_next_expire = UINT32_MAX;   // minimum Mirror::cpu_read_next_expire across g_out_mirrors (under g_out_mu)
 std::atomic<size_t> g_out_n{0};
 std::atomic<size_t> g_out_shadow_n{0};  // live non-stale shadow entries (fast gate for resolve_read / out_shadow_span)
 std::atomic<size_t> g_out_batched_n{0}; // entries deferred awaiting flush_batch()
@@ -2694,7 +2726,29 @@ void out_register(Mirror* m) {
     std::lock_guard<std::mutex> lk(g_out_mu);
     g_out_mirrors.push_back(m);
     static std::once_flag once;
-    std::call_once(once, [] { mem::ww::set_guard_handler([](uint64_t addr) { out_fetch(addr, kPageBytes, true); }); });
+    std::call_once(once, [] { mem::ww::set_guard_handler([](uint64_t addr, bool is_write) { out_fetch(addr, kPageBytes, true, is_write); }); });
+}
+
+void cpu_read_note_locked(Mirror* m, uint64_t first, uint64_t last, uint32_t now) {
+    if (!m || first > last || last >= m->npages) return;
+    m->cpu_read_next_expire = cpu_read_record(
+        m->cpu_read_holds, first, last, now,
+        [m](uint64_t f, uint64_t l, bool on) { bits_set(m->cpu_read.get(), f, l, on); });
+    if (m->cpu_read_next_expire < g_cpu_read_next_expire) g_cpu_read_next_expire = m->cpu_read_next_expire;
+}
+
+void cpu_read_expire_all_locked(uint32_t now) {
+    if (g_cpu_read_next_expire > now) return;
+    uint32_t next = UINT32_MAX;
+    for (Mirror* m : g_out_mirrors) {
+        if (m->cpu_read_next_expire <= now) {
+            m->cpu_read_next_expire = cpu_read_expire(
+                m->cpu_read_holds, now,
+                [m](uint64_t f, uint64_t l, bool on) { bits_set(m->cpu_read.get(), f, l, on); });
+        }
+        if (m->cpu_read_next_expire < next) next = m->cpu_read_next_expire;
+    }
+    g_cpu_read_next_expire = next;
 }
 
 // every page current in the copy, or newer there (a GPU result) and armed: the CPU has not written it since. 64 pages at a time: page by page
@@ -3208,6 +3262,7 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer)
     const uint32_t now = presents_now();
     {
         std::lock_guard<std::mutex> lk(g_out_mu);
+        cpu_read_expire_all_locked(now);
         const OutChanged changed;
         // Reserve upfront before mutating any OutEntry so std::bad_alloc cannot abort mid-loop leaving mutated state.
         const size_t n = g_out.size();
@@ -3410,16 +3465,21 @@ bool out_invalidate_flushed_range(uint64_t addr, uint64_t size) {
     return false;
 }
 
-void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
+void out_fetch(uint64_t addr, uint64_t size, bool by_fault, bool is_write) {
     if (!size || (!by_fault && !out_lazy() && !out_has_batched())) return;
     const uint64_t lo = addr & ~(kPageBytes - 1), hi = (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
+    const uint32_t now = presents_now();
     std::unique_lock<std::mutex> lk(g_out_mu);
     const OutChanged changed;
-    // later results in these pages go back at the end of their submission
-    for (Mirror* m : g_out_mirrors) {
-        const uint64_t base = reinterpret_cast<uint64_t>(m->pg->base), end = base + m->npages * kPageBytes;
-        if (hi <= base || lo >= end) continue;
-        bits_set(m->cpu_read.get(), (std::max(lo, base) - base) / kPageBytes, (std::min(hi, end) - 1 - base) / kPageBytes, true);
+    // Explicit CPU reads (nvnMemoryPool/BufferInvalidateMappedRange, cpu_view): hold later results on these pages
+    // for a timed window so per-frame readers avoid repeat waits while one-time load reads return to lazy VRAM holding.
+    // Guard faults mark only the overlapping OutEntry range below, and CPU writes (is_write == true) never mark cpu_read.
+    if (!by_fault && !is_write) {
+        for (Mirror* m : g_out_mirrors) {
+            const uint64_t base = reinterpret_cast<uint64_t>(m->pg->base), end = base + m->npages * kPageBytes;
+            if (hi <= base || lo >= end) continue;
+            cpu_read_note_locked(m, (std::max(lo, base) - base) / kPageBytes, (std::min(hi, end) - 1 - base) / kPageBytes, now);
+        }
     }
     for (int waits = 0;; ) {
         // rebuilt after every wait: entries may have changed or gone while the lock was free
@@ -3430,9 +3490,19 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
         for (size_t i = 0; i < g_out.size(); ++i) {
             const OutEntry& e = g_out[i];
             if (!overlaps(e, lo, hi) || !(e.guarded || e.serial)) continue;   // only in the submission being recorded: it goes back at its end
-            if (by_fault && e.m) {
-                bits_set(e.m->cpu_read.get(), e.first, e.last, true);
-                if (waits == 0) e.m->cpu_faults.fetch_add(1, std::memory_order_relaxed);
+            if (by_fault && e.m && waits == 0) {
+                if (e.size <= 65536) {
+                    // Any CPU touch (read or write) on a guarded small (<= 64 KiB) output triggers a
+                    // synchronous submit_once stall; after 2 faults in this pool, send small outputs
+                    // back eagerly at out_end_submit instead of guard-faulting and bloating g_out.
+                    e.m->cpu_faults.fetch_add(1, std::memory_order_relaxed);
+                    if (!is_write) cpu_read_note_locked(e.m, e.first, e.last, now);
+                } else if (!is_write) {
+                    // Large (> 64 KiB) outputs: only genuine CPU reads mark a timed cpu_read hold;
+                    // a one-time CPU write during a scene load never forces multi-MiB eager copy-backs
+                    // (repeated writes are handled by absorb_writes -> hot_until).
+                    cpu_read_note_locked(e.m, e.first, e.last, now);
+                }
             }
             idx.push_back(i);
             // a copy-back is recorded already (flushed): once that submission is done the pool is current, and later pool writes there
@@ -3499,6 +3569,10 @@ void out_unregister(Mirror* m) {
     std::lock_guard<std::mutex> lk(g_out_mu);
     const OutChanged changed;
     g_out_mirrors.erase(std::remove(g_out_mirrors.begin(), g_out_mirrors.end(), m), g_out_mirrors.end());
+    uint32_t next = UINT32_MAX;
+    for (const Mirror* om : g_out_mirrors)
+        if (om->cpu_read_next_expire < next) next = om->cpu_read_next_expire;
+    g_cpu_read_next_expire = next;
     // the pool is going away: its held results with it (the region's destruction makes every page writable again)
     g_out.erase(std::remove_if(g_out.begin(), g_out.end(), [m](const OutEntry& e) { return e.m == m; }), g_out.end());
     recompute_bounds();

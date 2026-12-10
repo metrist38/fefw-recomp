@@ -11,11 +11,20 @@
 
 NXTEST_GROUP(gfx_nvn_shadow_plan)
 
+using nxrt::nvn::be::gpu::CpuReadHold;
+using nxrt::nvn::be::gpu::PageRun;
 using nxrt::nvn::be::gpu::PoolAddrRange;
 using nxrt::nvn::be::gpu::ShadowDirtySpan;
 using nxrt::nvn::be::gpu::ShadowEvictItem;
 using nxrt::nvn::be::gpu::ShadowKey;
 using nxrt::nvn::be::gpu::ShadowKeyHash;
+using nxrt::nvn::be::gpu::cpu_read_expire;
+using nxrt::nvn::be::gpu::cpu_read_record;
+using nxrt::nvn::be::gpu::kCpuReadHoldPresents;
+using nxrt::nvn::be::gpu::kCpuReadMaxHolds;
+using nxrt::nvn::be::gpu::kCpuReadMaxRetries;
+using nxrt::nvn::be::gpu::kCpuReadQuietResetPresents;
+using nxrt::nvn::be::gpu::plan_rearm_runs;
 using nxrt::nvn::be::gpu::plan_shadow_dirty_spans;
 using nxrt::nvn::be::gpu::plan_shadow_evictions;
 using nxrt::nvn::be::gpu::shadow_allow_copy_fill;
@@ -271,4 +280,153 @@ NXTEST(subtract_live_pool_ranges_protects_reused_addresses) {
     // Zero size returns empty.
     subtract_live_pool_ranges(base, 0, {{base, kMiB}}, out);
     CHECK(out.empty());
+}
+
+NXTEST(rearm_runs_splits_around_hot_and_banned_pages) {
+    std::vector<PageRun> runs;
+
+    // Empty / inverted ranges produce no runs.
+    plan_rearm_runs(5, 5, [](uint64_t) { return true; }, runs);
+    CHECK(runs.empty());
+    plan_rearm_runs(8, 3, [](uint64_t) { return true; }, runs);
+    CHECK(runs.empty());
+
+    // All trackable -> one contiguous run.
+    plan_rearm_runs(10, 20, [](uint64_t) { return true; }, runs);
+    CHECK_EQ(runs.size(), size_t{1});
+    CHECK_EQ(runs[0].first, 10ull);
+    CHECK_EQ(runs[0].end, 20ull);
+
+    // None trackable -> empty.
+    plan_rearm_runs(10, 20, [](uint64_t) { return false; }, runs);
+    CHECK(runs.empty());
+
+    // Single hot page in the middle of a 1148-page (4.59 MiB) span splits into two cold runs instead of aborting.
+    plan_rearm_runs(0, 1148, [](uint64_t p) { return p != 500; }, runs);
+    CHECK_EQ(runs.size(), size_t{2});
+    CHECK_EQ(runs[0].first, 0ull);
+    CHECK_EQ(runs[0].end, 500ull);
+    CHECK_EQ(runs[1].first, 501ull);
+    CHECK_EQ(runs[1].end, 1148ull);
+
+    // Hot/banned pages at both edges and interior.
+    plan_rearm_runs(10, 20, [](uint64_t p) { return p != 10 && p != 13 && p != 14 && p != 19; }, runs);
+    CHECK_EQ(runs.size(), size_t{2});
+    CHECK_EQ(runs[0].first, 11ull);
+    CHECK_EQ(runs[0].end, 13ull);
+    CHECK_EQ(runs[1].first, 15ull);
+    CHECK_EQ(runs[1].end, 19ull);
+}
+
+NXTEST(cpu_read_holds_expire_one_time_reads_and_backoff_repeated_reads) {
+    std::vector<uint8_t> bits(2048, 0);
+    auto set_bits = [&](uint64_t f, uint64_t l, bool on) {
+        for (uint64_t p = f; p <= l; ++p) bits[static_cast<size_t>(p)] = on ? 1 : 0;
+    };
+    auto any_bit = [&](uint64_t f, uint64_t l) {
+        for (uint64_t p = f; p <= l; ++p)
+            if (bits[static_cast<size_t>(p)]) return true;
+        return false;
+    };
+
+    std::vector<CpuReadHold> holds;
+
+    // 1. One-time read of a 4.59 MiB range [0, 1147] at present 100.
+    uint32_t next = cpu_read_record(holds, 0, 1147, 100, set_bits);
+    CHECK_EQ(next, 100u + kCpuReadHoldPresents);
+    CHECK(any_bit(0, 1147));
+    CHECK_EQ(holds.size(), size_t{1});
+    CHECK(holds[0].active);
+
+    // Refresh while still active does NOT escalate retries.
+    next = cpu_read_record(holds, 0, 1147, 200, set_bits);
+    CHECK_EQ(next, 200u + kCpuReadHoldPresents);
+    CHECK_EQ(holds[0].retries, uint8_t{0});
+
+    // Before expiry -> still active.
+    next = cpu_read_expire(holds, 200u + kCpuReadHoldPresents - 1, set_bits);
+    CHECK(any_bit(0, 1147));
+    CHECK(holds[0].active);
+
+    // At expiry -> bits cleared, hold becomes inactive awaiting quiet reset.
+    const uint32_t exp1 = 200u + kCpuReadHoldPresents;
+    next = cpu_read_expire(holds, exp1, set_bits);
+    CHECK(!any_bit(0, 1147));
+    CHECK_EQ(holds.size(), size_t{1});
+    CHECK(!holds[0].active);
+    CHECK_EQ(next, exp1 + kCpuReadQuietResetPresents);
+
+    // After quiet window with no further reads -> pruned completely.
+    next = cpu_read_expire(holds, exp1 + kCpuReadQuietResetPresents, set_bits);
+    CHECK(holds.empty());
+    CHECK_EQ(next, UINT32_MAX);
+
+    // 2. Genuine per-frame reader: consecutive re-reads after each expiry back off and become permanent.
+    uint32_t now = 5000;
+    next = cpu_read_record(holds, 10, 20, now, set_bits);
+    CHECK_EQ(next, now + kCpuReadHoldPresents);
+    for (uint8_t r = 1; r <= kCpuReadMaxRetries; ++r) {
+        now = next;
+        cpu_read_expire(holds, now, set_bits);
+        CHECK(!any_bit(10, 20));
+        now += 1;  // immediately re-read on the next frame
+        next = cpu_read_record(holds, 10, 20, now, set_bits);
+        CHECK(any_bit(10, 20));
+        CHECK_EQ(holds[0].retries, r);
+        if (r < kCpuReadMaxRetries) {
+            CHECK_EQ(next, now + (kCpuReadHoldPresents << r));
+        } else {
+            CHECK_EQ(next, UINT32_MAX);
+            CHECK_EQ(holds[0].until, UINT32_MAX);
+        }
+    }
+    // Permanent hold never clears on future expires.
+    next = cpu_read_expire(holds, 1000000u, set_bits);
+    CHECK(any_bit(10, 20));
+    CHECK_EQ(next, UINT32_MAX);
+}
+
+NXTEST(cpu_read_holds_preserve_overlapping_active_bits_and_cap_cleanly) {
+    std::vector<uint8_t> bits(1024, 0);
+    auto set_bits = [&](uint64_t f, uint64_t l, bool on) {
+        for (uint64_t p = f; p <= l; ++p) bits[static_cast<size_t>(p)] = on ? 1 : 0;
+    };
+
+    // Overlapping holds A=[10,20] (expires at 700) and B=[15,25] (expires at 900).
+    std::vector<CpuReadHold> holds;
+    cpu_read_record(holds, 10, 20, 100, set_bits);
+    cpu_read_record(holds, 15, 25, 300, set_bits);
+
+    // At 700, A expires: 10..14 must clear, 15..25 must stay set!
+    uint32_t next = cpu_read_expire(holds, 700, set_bits);
+    for (uint64_t p = 10; p <= 14; ++p) CHECK_EQ(bits[static_cast<size_t>(p)], uint8_t{0});
+    for (uint64_t p = 15; p <= 25; ++p) CHECK_EQ(bits[static_cast<size_t>(p)], uint8_t{1});
+    CHECK_EQ(next, 900u);
+
+    // At 900, B expires: all 10..25 must clear.
+    cpu_read_expire(holds, 900, set_bits);
+    for (uint64_t p = 10; p <= 25; ++p) CHECK_EQ(bits[static_cast<size_t>(p)], uint8_t{0});
+
+    // Cap enforcement: > kCpuReadMaxHolds distinct sparse active ranges stay capped, never mark untouched
+    // gap pages, preserve overlapping active holds on eviction, and leave zero orphaned bits on expiry.
+    holds.clear();
+    std::fill(bits.begin(), bits.end(), uint8_t{0});
+    // Record an overlapping pair first: [0, 4] (expires soonest) and [2, 6] (expires last).
+    cpu_read_record(holds, 0, 4, 900, set_bits);
+    cpu_read_record(holds, 2, 6, 2000, set_bits);
+    for (size_t i = 0; i < kCpuReadMaxHolds + 20; ++i) {
+        const uint64_t pg = 10 + static_cast<uint64_t>(i * 2);
+        cpu_read_record(holds, pg, pg, 1000 + static_cast<uint32_t>(i), set_bits);
+        CHECK(holds.size() <= kCpuReadMaxHolds);
+    }
+    // [0, 4] was evicted first, clearing 0..1 while preserving [2, 6].
+    CHECK_EQ(bits[0], uint8_t{0});
+    CHECK_EQ(bits[1], uint8_t{0});
+    for (uint64_t p = 2; p <= 6; ++p) CHECK_EQ(bits[static_cast<size_t>(p)], uint8_t{1});
+    // Every odd gap page above 10 was never touched and must remain 0.
+    for (size_t i = 0; i < kCpuReadMaxHolds + 20; ++i) {
+        CHECK_EQ(bits[10 + i * 2 + 1], uint8_t{0});
+    }
+    cpu_read_expire(holds, 2000 + kCpuReadHoldPresents, set_bits);
+    for (size_t i = 0; i < bits.size(); ++i) CHECK_EQ(bits[i], uint8_t{0});
 }

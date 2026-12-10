@@ -672,3 +672,72 @@ NXTEST(delayed_writes_survive_repeated_recent_release_evictions) {
     CHECK_EQ(failed.load(), 0);
     teardown(r);
 }
+
+namespace {
+std::atomic<uint64_t> g_guard_test_addr{0};
+std::atomic<int> g_guard_test_write{-1};
+std::atomic<int> g_guard_test_calls{0};
+void test_guard_handler(uint64_t addr, bool is_write) {
+    g_guard_test_addr.store(addr, std::memory_order_relaxed);
+    g_guard_test_write.store(is_write ? 1 : 0, std::memory_order_relaxed);
+    g_guard_test_calls.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
+
+NXTEST(guard_handler_distinguishes_reads_from_writes) {
+    ww::Region* r = setup();
+    REQUIRE(r != nullptr);
+    ww::set_guard_handler(test_guard_handler);
+    auto reset = [&] {
+        g_guard_test_addr.store(0, std::memory_order_relaxed);
+        g_guard_test_write.store(-1, std::memory_order_relaxed);
+        g_guard_test_calls.store(0, std::memory_order_relaxed);
+    };
+
+    // 1. CPU read on guarded page -> is_write == false
+    REQUIRE(ww::arm(r, 2, 1));
+    REQUIRE(ww::guard(r, 2, 1));
+    reset();
+    volatile uint32_t v = *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 2 * kPg);
+    (void)v;
+    CHECK_EQ(g_guard_test_calls.load(), 1);
+    CHECK_EQ(g_guard_test_addr.load(), mem::kHeapBase + 2 * kPg);
+    CHECK_EQ(g_guard_test_write.load(), 0);
+    CHECK_EQ(prot_of(mem::kHeapBase + 2 * kPg), static_cast<DWORD>(PAGE_READONLY));
+
+    // 2. CPU write on guarded page -> is_write == true, then page becomes writable
+    REQUIRE(ww::arm(r, 3, 1));
+    REQUIRE(ww::guard(r, 3, 1));
+    reset();
+    *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 3 * kPg) = 0x12345678u;
+    CHECK_EQ(g_guard_test_calls.load(), 1);
+    CHECK_EQ(g_guard_test_addr.load(), mem::kHeapBase + 3 * kPg);
+    CHECK_EQ(g_guard_test_write.load(), 1);
+    CHECK_EQ(prot_of(mem::kHeapBase + 3 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK_EQ(*reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 3 * kPg), 0x12345678u);
+
+    // 3. OsReadScope (before_os_read) -> is_write == false
+    REQUIRE(ww::arm(r, 4, 1));
+    REQUIRE(ww::guard(r, 4, 1));
+    reset();
+    {
+        ww::OsReadScope scope(reinterpret_cast<void*>(mem::kHeapBase + 4 * kPg), kPg);
+        CHECK_EQ(g_guard_test_calls.load(), 1);
+        CHECK_EQ(g_guard_test_addr.load(), mem::kHeapBase + 4 * kPg);
+        CHECK_EQ(g_guard_test_write.load(), 0);
+    }
+
+    // 4. OsWriteScope (before_os_write) -> is_write == true
+    REQUIRE(ww::arm(r, 5, 1));
+    REQUIRE(ww::guard(r, 5, 1));
+    reset();
+    {
+        ww::OsWriteScope scope(reinterpret_cast<void*>(mem::kHeapBase + 5 * kPg), kPg);
+        CHECK_EQ(g_guard_test_calls.load(), 1);
+        CHECK_EQ(g_guard_test_addr.load(), mem::kHeapBase + 5 * kPg);
+        CHECK_EQ(g_guard_test_write.load(), 1);
+    }
+
+    ww::set_guard_handler(nullptr);
+    teardown(r);
+}
