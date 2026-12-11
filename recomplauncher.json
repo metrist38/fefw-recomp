@@ -39,7 +39,7 @@
         },
         {
             "id": "dlc",
-            "label": "Your dumped DLC (optional): the dlc folder with one folder per title id, each with a romfs folder in it. Leave empty to use dlc/ inside your game dump.",
+            "label": "Your dumped DLC (optional): the dlc folder with one folder per title id, each with a romfs folder in it. Leave empty to use dlc/ inside the folder you picked for the game; if you picked updates/<version>/, pick your dump's dlc folder here.",
             "role": "dlc",
             "optional": true,
             "formats": [
