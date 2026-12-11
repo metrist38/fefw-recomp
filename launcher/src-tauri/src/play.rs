@@ -70,12 +70,39 @@ pub fn runner(custom: &str) -> Result<Vec<String>, String> {
     }
     for r in ["umu-run", "wine"] {
         if on_path(r) {
-            return Ok(vec![r.to_string()]);
+            let prefix = wine_prefix(|k| std::env::var_os(k)).map(|p| format!("WINEPREFIX={}", p.to_string_lossy()));
+            return Ok(prefix.into_iter().chain([r.to_string()]).collect());
         }
     }
     Err("fefw.exe is a Windows program: on Linux it runs through Proton or Wine. Install Steam and its Proton (Library, Tools, Proton Experimental), umu-launcher (umu-run) or \
          Wine, or set the runner in Settings."
         .into())
+}
+
+/// RecompLauncher's data folder for this game (`RECOMPLAUNCHER_DATA`, which it sets for its setup step): the Wine prefix goes
+/// there, so nothing is written outside the game's folders. None when not run by it.
+fn launcher_data(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("RECOMPLAUNCHER_DATA").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// The prefix for Steam's Proton (STEAM_COMPAT_DATA_PATH): `<RECOMPLAUNCHER_DATA>/proton` under RecompLauncher, else
+/// ~/.local/share/fefw-recomp/proton.
+fn proton_prefix(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(d) = launcher_data(&var) {
+        return Some(d.join("proton"));
+    }
+    let xdg = var("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    let data = xdg.or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    Some(data.join("fefw-recomp/proton"))
+}
+
+/// The WINEPREFIX for umu-run and wine: `<RECOMPLAUNCHER_DATA>/wine` under RecompLauncher (unless WINEPREFIX is set), else None
+/// (their own default prefix, as before).
+fn wine_prefix(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if var("WINEPREFIX").is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    launcher_data(&var).map(|d| d.join("wine"))
 }
 
 /// The values of `"key" "value"` lines in a Valve KeyValues file (libraryfolders.vdf, toolmanifest.vdf, appmanifest_*.acf).
@@ -132,16 +159,12 @@ fn pick_proton(libs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Steam's Proton as runner words: the Steam Linux Runtime's entry point around it when its toolmanifest.vdf asks for one (as Steam
-/// starts a game), and STEAM_COMPAT_* set. The prefix is ~/.local/share/fefw-recomp/proton.
+/// starts a game), and STEAM_COMPAT_* set. The prefix is ~/.local/share/fefw-recomp/proton (`proton_prefix`).
 fn steam_proton() -> Option<Vec<String>> {
     let (root, libs) = steam_libraries()?;
     let pdir = pick_proton(&libs)?;
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?
-        .join("fefw-recomp/proton");
+    let data = proton_prefix(|k| std::env::var_os(k))?;
     std::fs::create_dir_all(&data).ok()?;
     let mut w = vec![format!("STEAM_COMPAT_DATA_PATH={}", s(&data)), format!("STEAM_COMPAT_CLIENT_INSTALL_PATH={}", s(&root))];
     let manifest = std::fs::read_to_string(pdir.join("toolmanifest.vdf")).unwrap_or_default();
@@ -649,6 +672,22 @@ mod tests {
             assert_eq!(vdf_values(vdf, "path"), ["/mnt/a b"]);
             assert_eq!(vdf_values(vdf, "require_tool_appid"), ["1628350"]);
         }
+    }
+
+    #[test]
+    fn wine_prefix_is_in_recomplauncher_data() {
+        fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
+            move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into())
+        }
+        let d = if cfg!(windows) { r"C:\g\recompdata" } else { "/g/recompdata" };
+        let home = [("HOME", "/home/me")];
+        assert_eq!(proton_prefix(env(&home)), Some(PathBuf::from("/home/me/.local/share/fefw-recomp/proton")), "as before without the launcher");
+        assert_eq!(wine_prefix(env(&home)), None, "umu-run and wine keep their own prefix without the launcher");
+        let rl = [("HOME", "/home/me"), ("RECOMPLAUNCHER_DATA", d)];
+        assert_eq!(proton_prefix(env(&rl)), Some(Path::new(d).join("proton")));
+        assert_eq!(wine_prefix(env(&rl)), Some(Path::new(d).join("wine")));
+        assert_eq!(wine_prefix(env(&[("RECOMPLAUNCHER_DATA", d), ("WINEPREFIX", "/p")])), None, "a WINEPREFIX the player set wins");
+        assert_eq!(wine_prefix(env(&[("RECOMPLAUNCHER_DATA", "")])), None, "empty is not set");
     }
 
     #[test]
