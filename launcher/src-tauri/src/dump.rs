@@ -341,11 +341,8 @@ mod tests {
     #[test]
     fn a_path_through_dot_dot_is_never_shortened() {
         // /games/FEFW/link/../dump is not /games/FEFW/dump when `link` is a symbolic link: the path is kept as it was given
-        let (base, through) = if cfg!(windows) {
-            (r"C:\games\FEFW", r"C:\games\FEFW\link\..\dump\romfs")
-        } else {
-            ("/games/FEFW", "/games/FEFW/link/../dump/romfs")
-        };
+        let (base, through) =
+            if cfg!(windows) { (r"C:\games\FEFW", r"C:\games\FEFW\link\..\dump\romfs") } else { ("/games/FEFW", "/games/FEFW/link/../dump/romfs") };
         let (base, through) = (Path::new(base), Path::new(through));
         assert_eq!(portable_path(through, base), game_path(through));
         assert_eq!(stamp_path(through, base), fwd(through));

@@ -395,7 +395,8 @@ mod tests {
         ensure_play_paths_on(&game, &p, || panic!("asked")).unwrap();
         assert_eq!(fs_value(&game, "fs", "exefs").as_deref(), Some("./game/dump/exefs"));
         assert_eq!(fs_value(&game, "nvn", "shader_cache").as_deref(), Some("./work/shaders/spirv"));
-        assert_eq!(fs_value(&game, "fs", "romfs"), Some(crate::dump::game_path(&p.romfs)));
+        // outside the run folder it stays absolute, with the slashes it had
+        assert_eq!(fs_value(&game, "fs", "romfs"), Some(abs(&p.romfs)));
         assert!(play_paths_ok(&game, &p));
 
         // one that points elsewhere (the folder before a move, written by an older launcher) is not
