@@ -6083,6 +6083,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     const VkExtent3D ext = tex_extent(t, s.level);
     P_CopyRegion r = p.has_region ? p.region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(ext.width), static_cast<int32_t>(ext.height), static_cast<int32_t>(ext.depth)};
     const uint32_t nvn_w = static_cast<uint32_t>(std::max<int32_t>(0, r.w));   // the buffer's row length without a row stride: the NVN width, not the clipped one
+    const uint32_t nvn_h = static_cast<uint32_t>(std::max<int32_t>(0, r.h));   // and the buffer's layer height without an image stride
     if (tex_scale(t) != 1.0f) {
         // clipped to the image, as the texture-to-texture copy does: below scale 1 the NVN region runs past the smaller image (out of
         // bounds for Vulkan; AMD and Intel may fault). The copy still uses NVN texel coordinates (the warning above).
@@ -6095,6 +6096,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         if (s.level < drop) { NVN_LOG_ONCE("copy-dropped-level", "a buffer copy names the level a texture is stored without ([gfx] texture_detail): skipped"); return; }
         s.level -= drop;
     }
+    if (r.w <= 0 || r.h <= 0) return;
     const FormatInfo* fi = t->fmt;
     const uint32_t bw = fi ? fi->block_w : 1, bh = fi ? fi->block_h : 1, bpb = fi ? fi->bytes : 4;
     uint32_t rw = static_cast<uint32_t>(r.w), rh = static_cast<uint32_t>(r.h), rd = std::max<int32_t>(1, r.d);
@@ -6102,15 +6104,21 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     const uint64_t row_blocks = (nvn_w + bw - 1) / bw;
     const uint64_t row_bytes = row_blocks * bpb;
     const uint64_t stride = p.row_stride > 0 ? static_cast<uint64_t>(p.row_stride) : row_bytes;
+    if (!stride) return;
+    const uint64_t nvn_rows = (nvn_h + bh - 1) / bh;
+    const uint64_t copy_rows = (rh + bh - 1) / bh;
     c.bufferRowLength = static_cast<uint32_t>(stride / bpb * bw);
-    c.bufferImageHeight = p.image_stride > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(p.image_stride) / stride * bh) : 0;
+    c.bufferImageHeight = p.image_stride > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(p.image_stride) / stride * bh)
+                                             : (nvn_h != rh ? static_cast<uint32_t>(nvn_rows * bh) : 0);
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.layer, 1};
     if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t) & VK_IMAGE_ASPECT_DEPTH_BIT;
     c.imageOffset = {r.x, r.y, r.z};
     c.imageExtent = {rw, rh, rd};
     if (t->b.target != NVN_TEXTURE_TARGET_3D && t->layers > 1 && !p.has_view) { c.imageSubresource.layerCount = tex_layers(t); c.imageExtent.depth = 1; }
     if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
-    const uint64_t buf_bytes = stride * ((rh + bh - 1) / bh) * rd;
+    const uint32_t slices = std::max<uint32_t>(c.imageSubresource.layerCount, c.imageExtent.depth);
+    const uint64_t layer_stride = p.image_stride > 0 ? static_cast<uint64_t>(p.image_stride) : stride * nvn_rows;
+    const uint64_t buf_bytes = slices > 1 ? layer_stride * (slices - 1) + stride * copy_rows : stride * copy_rows;
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true, 16) : resolve_buffer(p.address, buf_bytes);
     c.bufferOffset = br.offset;

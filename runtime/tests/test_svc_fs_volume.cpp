@@ -355,6 +355,40 @@ NXTEST(journal_read_only_mount_keeps_pending_writes) {
     CHECK_EQ(s, std::string("pending"));
 }
 
+// If an earlier commit partially applied (moving F d/a into committed storage) and then failed on another file, deleting /d after
+// the failure must NOT be cleared when the next commit finishes the earlier marker.
+NXTEST(journal_failed_commit_then_redelete_does_not_resurrect_folder) {
+    TempDir t("fail_redelete");
+    {
+        Volume v(t.root("save"), true, false, 0);
+        CHECK_EQ(v.create_dir("/d"), 0u);
+        CHECK(put(v, "/d/old", "OLD"));
+        CHECK_EQ(v.commit(), 0u);
+
+        CHECK_EQ(v.delete_dir_recursive("/d"), 0u);
+        CHECK_EQ(v.create_dir("/d"), 0u);
+        CHECK(put(v, "/d/a", "A2"));
+        CHECK(put(v, "/z", "Z"));
+
+        // Block renaming work/z -> root/z with a non-empty directory at root/z so F d/a succeeds and F z fails.
+        stdfs::create_directories(t.p / "save" / "z" / "blocker");
+        CHECK(v.commit() != 0u);
+        CHECK(stdfs::exists(t.p / "save.commit"));
+        CHECK(stdfs::exists(t.p / "save" / "d" / "a"));
+
+        // Delete /d again after the failed commit, then clear the blocker and commit.
+        CHECK_EQ(v.delete_dir_recursive("/d"), 0u);
+        stdfs::remove_all(t.p / "save" / "z");
+        CHECK_EQ(v.commit(), 0u);
+        CHECK(!stdfs::exists(t.p / "save.commit"));
+    }
+    Volume v(t.root("save"), true, false, 0);
+    CHECK_EQ(read_all(v, "/z"), std::string("Z"));
+    uint32_t type = 0;
+    CHECK_EQ(v.entry_type("/d", &type), rc::kPathNotFound);
+    CHECK(!stdfs::exists(t.p / "save" / "d"));
+}
+
 NXTEST(journal_crash_before_decision_changes_nothing) {
     TempDir t("crash0");
     {

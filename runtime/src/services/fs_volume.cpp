@@ -350,6 +350,22 @@ struct Volume::Impl {
         return f;
     }
 
+    // Records a deletion of `path` (and its subtree when `recursive`). Any matching entry in `failed_tombs` belonged to an
+    // unfinished earlier commit and is now superseded by this newer deletion, so finishing that earlier commit must not clear it.
+    void note_delete(const std::string& path, bool recursive) {
+        if (!journal) return;
+        std::error_code ec;
+        if (committed_visible(path) || stdfs::exists(cpath(path), ec)) tomb.insert(path);
+        failed_tombs.erase(path);
+        if (recursive) {
+            auto under = [&](const std::string& s) {
+                return s.size() > path.size() && s.compare(0, path.size(), path) == 0 && s[path.size()] == '/';
+            };
+            for (auto it = tomb.begin(); it != tomb.end();) it = under(*it) ? tomb.erase(it) : std::next(it);
+            for (auto it = failed_tombs.begin(); it != failed_tombs.end();) it = under(*it) ? failed_tombs.erase(it) : std::next(it);
+        }
+    }
+
     // The parents of `path` exist as directories (in some layer); creates them in the work layer.
     uint32_t ensure_parents(const std::string& path) {
         const std::string par = parent_of(path);
@@ -533,7 +549,7 @@ uint32_t Volume::delete_file(const std::string& path) {
     if (!f.exists || f.is_dir) return rc::kPathNotFound;
     std::error_code ec;
     stdfs::remove(p_->wpath(path), ec);
-    if (p_->committed_visible(path)) p_->tomb.insert(path);
+    p_->note_delete(path, false);
     return 0;
 }
 
@@ -557,7 +573,7 @@ uint32_t Volume::delete_dir(const std::string& path) {
     if (!items.empty()) return rc::kDirectoryNotEmpty;
     std::error_code ec;
     stdfs::remove(p_->wpath(path), ec);
-    if (p_->committed_visible(path)) p_->tomb.insert(path);
+    p_->note_delete(path, false);
     return 0;
 }
 
@@ -568,10 +584,7 @@ uint32_t Volume::delete_dir_recursive(const std::string& path) {
     if (path == "/" || !f.exists || !f.is_dir) return rc::kPathNotFound;
     std::error_code ec;
     stdfs::remove_all(p_->wpath(path), ec);
-    if (p_->committed_visible(path)) p_->tomb.insert(path);
-    // work-layer tombstones below a re-created directory no longer apply
-    for (auto it = p_->tomb.begin(); it != p_->tomb.end();)
-        it = (it->size() > path.size() && it->compare(0, path.size(), path) == 0 && (*it)[path.size()] == '/') ? p_->tomb.erase(it) : std::next(it);
+    p_->note_delete(path, true);
     return 0;
 }
 
@@ -602,7 +615,7 @@ uint32_t Volume::rename_file(const std::string& from, const std::string& to) {
     std::error_code ec;
     stdfs::rename(p_->wpath(from), p_->wpath(to), ec);
     if (ec) return rc::kGenericFailure;
-    if (p_->committed_visible(from)) p_->tomb.insert(from);
+    p_->note_delete(from, false);
     return 0;
 }
 
@@ -619,7 +632,7 @@ uint32_t Volume::rename_dir(const std::string& from, const std::string& to) {
     std::error_code ec;
     stdfs::rename(p_->wpath(from), p_->wpath(to), ec);
     if (ec) return rc::kGenericFailure;
-    if (p_->committed_visible(from)) p_->tomb.insert(from);
+    p_->note_delete(from, true);
     return 0;
 }
 
@@ -700,20 +713,12 @@ uint32_t Volume::commit() {
     RootLock lock(to_u8(s.root));
     std::error_code ec;
     // A decided commit that is not finished (this mount's apply failed, or a crashed process's was kept at start) would be replaced by
-    // this one's marker and the rest of it lost: it is run once more first. Its deletions are then done, so they leave the tombstones
-    // (otherwise this commit's D lines would delete the files it moved in). If it fails again, this commit goes ahead as before.
+    // this one's marker and the rest of it lost: it is run once more first. Only deletions still tracked in `s.failed_tombs` (belonging
+    // exclusively to this mount's failed commit and not superseded by a newer post-failure deletion) are removed from `s.tomb` once the
+    // earlier commit finishes; newer deletions made after the failure stay in `s.tomb`. If it fails again, this commit goes ahead as before.
     if (stdfs::exists(s.marker, ec)) {
-        std::set<std::string> its_d;
-        {
-            std::ifstream in(s.marker, std::ios::binary);
-            std::string line;
-            while (std::getline(in, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line.size() > 2 && line[0] == 'D') its_d.insert("/" + line.substr(2));
-            }
-        }
         if (apply_marker(s.marker) >= 0) {
-            for (const std::string& t : its_d) s.tomb.erase(t);
+            for (const std::string& t : s.failed_tombs) s.tomb.erase(t);
             s.failed_tombs.clear();
             NXLOG_I("fs", "save commit %s: an earlier decided commit is finished now", to_u8(s.root).c_str());
         } else {
@@ -760,6 +765,8 @@ uint32_t Volume::commit() {
         NXLOG_E("fs", "save commit %s: the changed files could not all be listed (%s): not committed", to_u8(s.root).c_str(), ec.message().c_str());
         return rc::kGenericFailure;
     }
+    std::sort(dirs.begin(), dirs.end());
+    std::sort(files.begin(), files.end());
     for (const std::string& d : dirs) body += "M " + d + "\n";
     for (const std::string& f : files) body += "F " + f + "\n";
     changes += static_cast<int>(dirs.size() + files.size());

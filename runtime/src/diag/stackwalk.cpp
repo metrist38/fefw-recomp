@@ -51,12 +51,20 @@ struct ThreadBasicInfo {   // THREAD_BASIC_INFORMATION (winternl.h has no defini
 };
 using NtQueryInformationThreadFn = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
 
+// Resolved once at module startup (before any thread is suspended): calling GetModuleHandleW inside capture_stack_guarded could
+// wait on Windows' loader lock if the suspended thread holds it while loading a DLL.
+const NtQueryInformationThreadFn g_nt_query_info_thread = []() noexcept -> NtQueryInformationThreadFn {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll ? reinterpret_cast<NtQueryInformationThreadFn>(
+                       reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryInformationThread")))
+                 : nullptr;
+}();
+
 // The thread's own stack, from its TEB (NT_TIB StackLimit/StackBase); false when unknown.
 bool stack_bounds(HANDLE thread, uint64_t* limit, uint64_t* base) {
-    static const auto query = reinterpret_cast<NtQueryInformationThreadFn>(
-        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread")));
     ThreadBasicInfo tbi{};
-    if (!query || query(thread, 0 /* ThreadBasicInformation */, &tbi, sizeof tbi, nullptr) < 0 || !tbi.teb) return false;
+    if (!g_nt_query_info_thread || g_nt_query_info_thread(thread, 0 /* ThreadBasicInformation */, &tbi, sizeof tbi, nullptr) < 0 || !tbi.teb)
+        return false;
     const NT_TIB* tib = static_cast<const NT_TIB*>(tbi.teb);   // a live thread's TEB: we hold a handle and it is suspended
     *limit = reinterpret_cast<uint64_t>(tib->StackLimit);
     *base = reinterpret_cast<uint64_t>(tib->StackBase);
