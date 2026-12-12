@@ -20,7 +20,7 @@
     "inputs": [
         {
             "id": "game",
-            "label": "Your decrypted dump of Fire Emblem: Fortune's Weave for Nintendo Switch 2 at update 131072: a folder with exefs/ and romfs/ (or base/ and updates/<version>/), or its .nup package.",
+            "label": "Your game (.nup, or a dump folder): Fire Emblem: Fortune's Weave for Nintendo Switch 2 at update 131072, as its .nup package or a decrypted dump folder with exefs/ and romfs/ (in a dump with base/ and updates/, pick its updates/<version>/ folder).",
             "role": "game",
             "formats": [
                 {
@@ -39,7 +39,7 @@
         },
         {
             "id": "dlc",
-            "label": "Your dumped DLC (optional): the dlc folder with one folder per title id, each with a romfs folder in it. Leave empty to use dlc/ inside your game dump.",
+            "label": "Your dumped DLC (optional): the dlc folder with one folder per title id, each with a romfs folder in it. Leave empty to use dlc/ inside the folder you picked for the game; if you picked updates/<version>/, pick your dump's dlc folder here.",
             "role": "dlc",
             "optional": true,
             "formats": [
@@ -67,7 +67,10 @@
     "start": {
         "program": [
             "fefw.exe"
-        ]
+        ],
+        "env": {
+            "NXRT_UPDATE_CHECK": "false"
+        }
     },
     "exit_codes": {
         "10": "fefw.exe and fefw_rt.dll are from different releases. Run Set up again.",
