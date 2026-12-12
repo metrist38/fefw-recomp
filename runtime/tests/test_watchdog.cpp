@@ -9,6 +9,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/symbols.h"
+#include "../src/diag/stackwalk.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -691,4 +692,53 @@ NXTEST(deferred_delete_retries_after_lock_release) {
     nxrt::watchdog_stop();
     CHECK_MSG(!file_exists(rep), "deferred freeze report was not removed after lock release");
     std::remove(rep.c_str());
+}
+
+NXTEST(capture_stack_guarded_bounds_and_suspended_thread) {
+    CHECK(!nxrt::stack_walk_faulting());
+    Worker w("guarded-walk");
+    w.spin = true;
+    w.start();
+    CHECK(wait_for([&] { return w.ready.load(); }, 2000));
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                          GetThreadId(static_cast<HANDLE>(w.th.native_handle())));
+    REQUIRE(h != nullptr);
+
+    // Real suspended thread walk stays inside its TEB stack bounds without faulting.
+    REQUIRE(SuspendThread(h) != static_cast<DWORD>(-1));
+    CONTEXT tc{};
+    tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    const bool got = GetThreadContext(h, &tc) != 0;
+    uint64_t frames[32] = {};
+    bool faulted = true;
+    size_t n = 0;
+    if (got) n = nxrt::detail::capture_stack_guarded(h, &tc, frames, 32, &faulted);
+
+    // Out-of-bounds RSP (e.g. switched/corrupt stack pointer) returns Rip only without touching memory.
+    CONTEXT bad = tc;
+    bad.Rip = 0x12345678ull;
+    bad.Rsp = 0x1000ull;
+    uint64_t bad_frames[8] = {};
+    bool bad_faulted = true;
+    const size_t bad_n = nxrt::detail::capture_stack_guarded(h, &bad, bad_frames, 8, &bad_faulted);
+
+    // Zero Rip with out-of-bounds RSP returns 0 frames; max == 0 returns 0 frames.
+    bad.Rip = 0;
+    bool zero_faulted = true;
+    const size_t zero_n = nxrt::detail::capture_stack_guarded(h, &bad, bad_frames, 8, &zero_faulted);
+    const size_t empty_n = nxrt::detail::capture_stack_guarded(h, &tc, bad_frames, 0, &zero_faulted);
+
+    ResumeThread(h);
+    CloseHandle(h);
+    w.join();
+
+    CHECK(got);
+    CHECK(n >= 1);
+    CHECK(!faulted);
+    CHECK_EQ(bad_n, 1u);
+    CHECK_EQ(bad_frames[0], 0x12345678ull);
+    CHECK(!bad_faulted);
+    CHECK_EQ(zero_n, 0u);
+    CHECK_EQ(empty_n, 0u);
+    CHECK(!nxrt::stack_walk_faulting());
 }
