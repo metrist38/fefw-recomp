@@ -182,6 +182,12 @@ pub(crate) fn same_build(mod_bid: &str, main_bid: &str) -> bool {
     t.len() >= 16 && t.len() <= 64 && full.starts_with(&t) && full[t.len()..].chars().all(|c| c == '0')
 }
 
+fn read_nso_build_id(path: &Path) -> Option<String> {
+    let mut head = [0u8; 0x60];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    Some(head[0x40..0x60].iter().map(|b| format!("{b:02X}")).collect())
+}
+
 /// main's build ID (NSO header +0x40, 32 bytes) as hex and its code (.text memory offset and size, header +0x14 / +0x18); None
 /// when the file cannot be read.
 pub(crate) fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
@@ -189,6 +195,32 @@ pub(crate) fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
     fs::File::open(p.plain_exefs().join("main")).and_then(|mut f| f.read_exact(&mut head)).ok()?;
     let word = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]) as u64;
     Some((head[0x40..0x60].iter().map(|b| format!("{b:02X}")).collect(), word(0x14), word(0x18)))
+}
+
+/// Best-known `main` build ID for a game install: `<exefs>/main`, else `<game_dir>/exefs/main`, else the package's
+/// `dump_hashes.json` or checkout's supported builds list (empty string if none is available).
+pub(crate) fn main_build_id_for_game(game_dir: &Path, setup_paths: Option<&Paths>) -> String {
+    if let Some((bid, _, _)) = setup_paths.and_then(main_header) {
+        return bid;
+    }
+    if let Some(bid) = read_nso_build_id(&game_dir.join("exefs").join("main")) {
+        return bid;
+    }
+    if let Some(p) = setup_paths {
+        if let Some(pkg) = &p.package {
+            let v: serde_json::Value =
+                fs::read_to_string(pkg.join("build").join("dump_hashes.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            if let Some(bid) = v["main_build_id"].as_str() {
+                if !bid.is_empty() {
+                    return bid.to_ascii_uppercase();
+                }
+            }
+        }
+        if let Some((bid, _)) = crate::dump::supported_builds(&p.repo).into_iter().next() {
+            return bid;
+        }
+    }
+    String::new()
 }
 
 /// One site a mod adds: the mod's name (`<folder>` or `<folder>/<subfolder>`), `<mod>/exefs/<file>:<line>`, kind, guest address.
@@ -431,16 +463,51 @@ pub(crate) fn is_switch_nso_file(path: &Path) -> bool {
     fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"NSO0"
 }
 
-/// Whether an `.ips` or `.pchtxt` file applies to `main`'s build ID (`""` when unknown: assume it may apply).
+/// Whether an IPS / IPS32 patch contains at least one non-empty record (matching fefw_build.py `parse_ips` + `if b:`).
+/// Malformed or truncated files return `true` so they are not silently ignored.
+fn ips_has_nonempty_record(data: &[u8]) -> bool {
+    let (osz, end): (usize, &[u8]) = if data.starts_with(b"IPS32") {
+        (4, b"EEOF")
+    } else if data.starts_with(b"PATCH") {
+        (3, b"EOF")
+    } else {
+        return true;
+    };
+    let mut p = 5usize;
+    loop {
+        if data.get(p..p + end.len()) == Some(end) && p + end.len() + 3 >= data.len() {
+            return false;
+        }
+        if p + osz + 2 > data.len() {
+            return true;
+        }
+        let size = u16::from_be_bytes([data[p + osz], data[p + osz + 1]]) as usize;
+        p += osz + 2;
+        if size == 0 {
+            if p + 3 > data.len() {
+                return true;
+            }
+            let count = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
+            if count > 0 {
+                return true;
+            }
+            p += 3;
+        } else {
+            return true;
+        }
+    }
+}
+
+/// Whether an `.ips` or `.pchtxt` file applies non-empty patch records to `main`'s build ID (`""` when unknown: match any build ID).
 pub(crate) fn patch_matches_build(path: &Path, main_bid: &str) -> bool {
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
     if ext == "ips" {
-        return main_bid.is_empty() || path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| same_build(stem, main_bid));
+        if !main_bid.is_empty() && !path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| same_build(stem, main_bid)) {
+            return false;
+        }
+        return fs::read(path).map_or(true, |data| ips_has_nonempty_record(&data));
     }
     if ext == "pchtxt" {
-        if main_bid.is_empty() {
-            return true;
-        }
         let Ok(text) = fs::read_to_string(path) else { return true };
         let mut bid: Option<&str> = None;
         let mut enabled = false;
@@ -460,16 +527,24 @@ pub(crate) fn patch_matches_build(path: &Path, main_bid: &str) -> bool {
             } else if low == "@disabled" {
                 enabled = false;
             } else if !low.starts_with('@') && enabled {
-                let mut parts = line.split_whitespace();
-                if let (Some(addr), Some(_)) = (parts.next(), parts.next()) {
-                    if addr.len() == 8 && addr.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        has_patch = true;
+                let mut parts = line.splitn(2, char::is_whitespace);
+                if let (Some(addr), Some(rest)) = (parts.next(), parts.next()) {
+                    let val = rest.trim();
+                    if addr.len() == 8 && addr.bytes().all(|b| b.is_ascii_hexdigit()) && !val.is_empty() {
+                        if let Some(inner) = val.strip_prefix('"') {
+                            // Unclosed string is malformed (fefw_build.py fails); non-empty string has bytes.
+                            if !inner.ends_with('"') || inner.len() > 1 {
+                                has_patch = true;
+                            }
+                        } else if val.chars().any(|c| !c.is_whitespace()) {
+                            has_patch = true;
+                        }
                     }
                 }
             }
         }
         return match bid {
-            Some(b) => has_patch && same_build(b, main_bid),
+            Some(b) => has_patch && (main_bid.is_empty() || same_build(b, main_bid)),
             None => true,
         };
     }
@@ -477,9 +552,10 @@ pub(crate) fn patch_matches_build(path: &Path, main_bid: &str) -> bool {
 }
 
 /// A hash of the files under `mods` that go into the build (exefs/*.ips, *.pchtxt, *.sites, and Switch NSO executables that
-/// fefw_build.py collect_exefs_patches rejects: main, sdk, rtld, subsdk*): their paths, sizes and modification times. Adding,
-/// changing, removing or switching off (renaming) a mod that has them changes it, so the next check asks fefw_build.py again. It
-/// may change for a file the build ignores (another game version's patch, say); that only costs one more check.
+/// fefw_build.py collect_exefs_patches inspects — by filename or `NSO0` magic — plus companion DLLs beside them): their paths,
+/// sizes and modification times. Adding, changing, removing or switching off (renaming) a mod that has them changes it, so the
+/// next check asks fefw_build.py again. It may change for a file the build ignores (another game version's patch, say); that only
+/// costs one more check.
 fn mods_fingerprint(mods: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     fn walk(dir: &Path, depth: u32, out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>) {
@@ -500,16 +576,16 @@ fn mods_fingerprint(mods: &Path) -> u64 {
                 continue;
             }
             let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-            let is_nso = is_switch_nso_name(&path);
-            if matches!(ext.as_str(), "ips" | "pchtxt" | "sites") || is_nso {
-                if is_nso {
-                    has_nso = true;
-                }
+            if matches!(ext.as_str(), "ips" | "pchtxt" | "sites") {
                 let m = e.metadata().ok();
                 out.push((path.to_string_lossy().into_owned(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok())));
             } else if ext == "dll" {
                 let m = e.metadata().ok();
                 dlls.push((path.to_string_lossy().into_owned(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok())));
+            } else if is_switch_nso_file(&path) {
+                has_nso = true;
+                let m = e.metadata().ok();
+                out.push((path.to_string_lossy().into_owned(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok())));
             }
         }
         // A dual-format mod (Switch NSO + PC recomp DLL) is accepted only while its DLL is present, so track DLLs alongside NSOs.
@@ -1554,8 +1630,50 @@ mod tests {
         let before_dll = mods_fingerprint(&dir);
         fs::write(dll_only.join("pure.dll"), "MZ").unwrap();
         assert_eq!(mods_fingerprint(&dir), before_dll, "a pure DLL mod does not trigger a rebuild check");
+        // Content-detected NSO (arbitrary filename with NSO0 magic) and companion DLL changes invalidate the fingerprint.
+        let custom = dir.join("custom_nso").join("exefs");
+        fs::create_dir_all(&custom).unwrap();
+        let before_custom = mods_fingerprint(&dir);
+        fs::write(custom.join("custom_module.bin"), b"NSO0payload").unwrap();
+        let with_custom = mods_fingerprint(&dir);
+        assert_ne!(with_custom, before_custom, "content-detected NSO added");
+        fs::write(custom.join("helper.dll"), b"MZ").unwrap();
+        assert_ne!(mods_fingerprint(&dir), with_custom, "companion DLL beside content-detected NSO");
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mods_fingerprint(&dir), mods_fingerprint(&dir.join("missing")), "no mods folder");
+    }
+
+    #[test]
+    fn patch_matches_build_requires_nonempty_matching_records() {
+        let dir = std::env::temp_dir().join(format!("fefw_patch_match_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let main_bid = "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77";
+
+        let empty_ips = dir.join(format!("{main_bid}.ips"));
+        fs::write(&empty_ips, b"IPS32EEOF").unwrap();
+        assert!(!patch_matches_build(&empty_ips, main_bid), "empty matching IPS32 does not apply");
+
+        let nonempty_ips = dir.join(format!("{main_bid}000000000000000000000000.ips"));
+        let mut bytes = b"IPS32".to_vec();
+        bytes.extend_from_slice(&0x110u32.to_be_bytes());
+        bytes.extend_from_slice(&4u16.to_be_bytes());
+        bytes.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+        bytes.extend_from_slice(b"EEOF");
+        fs::write(&nonempty_ips, &bytes).unwrap();
+        assert!(patch_matches_build(&nonempty_ips, main_bid));
+        assert!(!patch_matches_build(&nonempty_ips, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        let disabled_pch = dir.join("disabled.pchtxt");
+        fs::write(&disabled_pch, format!("@nsobid-{main_bid}\n@disabled\n00000100 1F2003D5\n")).unwrap();
+        assert!(!patch_matches_build(&disabled_pch, main_bid));
+
+        let enabled_pch = dir.join("enabled.pchtxt");
+        fs::write(&enabled_pch, format!("@nsobid-{main_bid}\n@enabled\n00000100 1F2003D5\n")).unwrap();
+        assert!(patch_matches_build(&enabled_pch, main_bid));
+        assert!(!patch_matches_build(&enabled_pch, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

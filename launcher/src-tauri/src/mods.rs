@@ -367,7 +367,7 @@ pub fn list_mods(game_dir: &Path, setup_paths: Option<&Paths>) -> ModsSnapshot {
     let discovered = discover_mods(&mods_dir);
 
     let header = setup_paths.and_then(setup::main_header);
-    let main_bid = header.as_ref().map(|h| h.0.as_str()).unwrap_or("");
+    let main_bid = setup::main_build_id_for_game(game_dir, setup_paths);
     let exe_path = setup_paths.map(|p| p.exe());
     let exe_exists = exe_path.as_ref().is_some_and(|p| p.is_file());
     let exe_mtime = exe_path.as_ref().and_then(|p| fs::metadata(p).ok().and_then(|m| m.modified().ok()));
@@ -385,7 +385,7 @@ pub fn list_mods(game_dir: &Path, setup_paths: Option<&Paths>) -> ModsSnapshot {
 
     for (idx, dm) in discovered.into_iter().enumerate() {
         let has_romfs = dm.path.join("romfs").is_dir();
-        let exefs = inspect_exefs(&dm.path, main_bid);
+        let exefs = inspect_exefs(&dm.path, &main_bid);
         let manifest = read_manifest(&dm.path);
         let name = non_empty(manifest.name).unwrap_or_else(|| display_name_from_folder(&dm.folder));
 
@@ -822,29 +822,61 @@ mod tests {
     fn flags_emulator_only_switch_nso_mods() {
         let base = mktemp("switch_nso");
         let mods = base.join("mods");
+        // Write a synthetic exefs/main NSO header with build ID DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.
+        let main_bid = "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77";
+        let mut main_head = vec![0u8; 0x100];
+        main_head[0..4].copy_from_slice(b"NSO0");
+        let bid_bytes: [u8; 20] =
+            [0xDB, 0x93, 0xB0, 0x12, 0x5F, 0x48, 0x50, 0x60, 0x1D, 0x61, 0xC3, 0xED, 0xDE, 0x01, 0x2F, 0x8E, 0xB2, 0xEC, 0xFE, 0x77];
+        main_head[0x40..0x54].copy_from_slice(&bid_bytes);
+        fs::create_dir_all(base.join("exefs")).unwrap();
+        fs::write(base.join("exefs/main"), &main_head).unwrap();
 
-        // Emulator mod: exefs/sdk + .ips
+        let mut nonempty_ips = b"IPS32".to_vec();
+        nonempty_ips.extend_from_slice(&0x110u32.to_be_bytes());
+        nonempty_ips.extend_from_slice(&4u16.to_be_bytes());
+        nonempty_ips.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+        nonempty_ips.extend_from_slice(b"EEOF");
+
+        // Emulator mod: exefs/sdk + non-empty matching .ips
         let emu = mods.join("Customizer/exefs");
         fs::create_dir_all(&emu).unwrap();
         fs::write(emu.join("sdk"), b"NSO0").unwrap();
-        fs::write(emu.join("DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips"), b"IPS32EEOF").unwrap();
+        fs::write(emu.join(format!("{main_bid}.ips")), &nonempty_ips).unwrap();
 
         // Standalone NSO mod (exefs/subsdk9, no .dll)
         let sky = mods.join("SkylineMod/exefs");
         fs::create_dir_all(&sky).unwrap();
         fs::write(sky.join("subsdk9"), b"NSO0").unwrap();
 
-        // Dual-format mod (.dll + subsdk9, no main patch): allowed
-        let dual = mods.join("DualMod/exefs");
-        fs::create_dir_all(&dual).unwrap();
-        fs::write(dual.join("subsdk9"), b"NSO0").unwrap();
-        fs::write(dual.join("dual.dll"), b"MZ").unwrap();
+        // Dual-format mod (.dll + subsdk9 + non-matching build patch): allowed
+        let dual_other = mods.join("DualOtherPatch/exefs");
+        fs::create_dir_all(&dual_other).unwrap();
+        fs::write(dual_other.join("subsdk9"), b"NSO0").unwrap();
+        fs::write(dual_other.join("dual.dll"), b"MZ").unwrap();
+        fs::write(dual_other.join("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.ips"), &nonempty_ips).unwrap();
+
+        // Dual-format mod (.dll + subsdk9 + empty matching .ips): allowed
+        let dual_empty = mods.join("DualEmptyPatch/exefs");
+        fs::create_dir_all(&dual_empty).unwrap();
+        fs::write(dual_empty.join("subsdk9"), b"NSO0").unwrap();
+        fs::write(dual_empty.join("dual.dll"), b"MZ").unwrap();
+        fs::write(dual_empty.join(format!("{main_bid}.ips")), b"IPS32EEOF").unwrap();
+
+        // Dual-format mod (.dll + sdk + non-empty matching .ips): flagged (main patch depends on sdk)
+        let dual_bad = mods.join("DualBadPatch/exefs");
+        fs::create_dir_all(&dual_bad).unwrap();
+        fs::write(dual_bad.join("sdk"), b"NSO0").unwrap();
+        fs::write(dual_bad.join("dual.dll"), b"MZ").unwrap();
+        fs::write(dual_bad.join(format!("{main_bid}.ips")), &nonempty_ips).unwrap();
 
         let snap = list_mods(&base, None);
         let by_folder: HashMap<_, _> = snap.mods.iter().map(|m| (m.folder.as_str(), m)).collect();
         assert_eq!(by_folder["Customizer"].switch_nso_files, vec!["sdk"]);
         assert_eq!(by_folder["SkylineMod"].switch_nso_files, vec!["subsdk9"]);
-        assert!(by_folder["DualMod"].switch_nso_files.is_empty());
+        assert!(by_folder["DualOtherPatch"].switch_nso_files.is_empty());
+        assert!(by_folder["DualEmptyPatch"].switch_nso_files.is_empty());
+        assert_eq!(by_folder["DualBadPatch"].switch_nso_files, vec!["sdk"]);
 
         let _ = fs::remove_dir_all(&base);
     }

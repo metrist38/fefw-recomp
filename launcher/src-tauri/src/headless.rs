@@ -669,7 +669,9 @@ fn mods_inspect(cfg: &Config, source_path: &str) -> Result<Value, String> {
     mod_install::cleanup_abandoned_staging();
     let repo = crate::need_repo(cfg)?;
     let game_dir = crate::game_dir_of(cfg, &repo);
-    let preview = mod_install::inspect_source(&game_dir.join("mods"), Path::new(source_path))?;
+    let setup_paths = crate::paths(cfg).ok();
+    let main_bid = setup::main_build_id_for_game(&game_dir, setup_paths.as_ref());
+    let preview = mod_install::inspect_source_for_build(&game_dir.join("mods"), Path::new(source_path), &main_bid)?;
     let mut val = serde_json::to_value(preview).map_err(|e| format!("cannot serialize install preview: {e}"))?;
     val["state"] = "done".into();
     Ok(val)
@@ -731,8 +733,10 @@ fn mods_download(cfg: &Config, payload_json: &str) -> Result<Value, String> {
     mod_install::cleanup_abandoned_staging();
     let repo = crate::need_repo(cfg)?;
     let game_dir = crate::game_dir_of(cfg, &repo);
+    let setup_paths = crate::paths(cfg).ok();
+    let main_bid = setup::main_build_id_for_game(&game_dir, setup_paths.as_ref());
     let file_name = payload.file.name.clone();
-    let preview = mod_browse::download_and_inspect(&game_dir.join("mods"), &payload.item, &payload.file, |prog| {
+    let preview = mod_browse::download_and_inspect(&game_dir.join("mods"), &payload.item, &payload.file, &main_bid, |prog| {
         emit(
             "progress",
             json!({

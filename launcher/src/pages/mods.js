@@ -203,6 +203,21 @@ export async function render(el, ctx) {
     draw();
   }
 
+  function makeInstallState(preview, installedStem = null) {
+    return {
+      preview,
+      items: preview.candidates.map((c) => {
+        const useInstalledTarget = preview.candidates.length === 1 && installedStem && !c.existing_folder;
+        return {
+          id: c.id,
+          checked: !(c.switch_nso_files?.length > 0),
+          target_name: useInstalledTarget ? installedStem : c.target_name,
+          replace_existing: Boolean(c.existing_folder || useInstalledTarget),
+        };
+      }),
+    };
+  }
+
   async function startRemoteDownload(file) {
     if (!detailState?.detail || detailState.downloadingFileId || busy) return;
     const myDetailSeq = detailState.seq;
@@ -220,18 +235,7 @@ export async function render(el, ctx) {
       const installedMatch = installedStateFor(item);
       const installedStem = installedMatch.folder && !installedMatch.folder.includes('/') ? stripFolderPrefixes(installedMatch.folder) : null;
       detailState = null;
-      installState = {
-        preview,
-        items: preview.candidates.map((c) => {
-          const useInstalledTarget = preview.candidates.length === 1 && installedStem && !c.existing_folder;
-          return {
-            id: c.id,
-            checked: true,
-            target_name: useInstalledTarget ? installedStem : c.target_name,
-            replace_existing: Boolean(c.existing_folder || useInstalledTarget),
-          };
-        }),
-      };
+      installState = makeInstallState(preview, installedStem);
     } catch (e) {
       if (detailState && detailState.seq === myDetailSeq) {
         detailState.downloadingFileId = null;
@@ -309,15 +313,7 @@ export async function render(el, ctx) {
         api('cancel_mod_install', { sessionId: preview.session_id }).catch(() => {});
         return;
       }
-      installState = {
-        preview,
-        items: preview.candidates.map((c) => ({
-          id: c.id,
-          checked: !(c.switch_nso_files?.length > 0),
-          target_name: c.target_name,
-          replace_existing: Boolean(c.existing_folder),
-        })),
-      };
+      installState = makeInstallState(preview);
     } catch (e) {
       toast(errText(e), 'error');
     } finally {
