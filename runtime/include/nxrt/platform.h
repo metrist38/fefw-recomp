@@ -79,6 +79,11 @@ bool gamepad_poll(uint32_t id, GamepadRaw* out);                       // false 
 bool gamepad_sensors(uint32_t id, float accel[3], float gyro[3]);      // latest accelerometer (m/s^2) and gyro (rad/s) in SDL's axes; false without both sensors
 bool gamepad_rumble(uint32_t id, uint16_t low, uint16_t high, uint32_t duration_ms);   // 0..65535 per motor; (0, 0) stops it; false when unsupported
 
+// Switch 2 controllers on a USB cable that SDL lists only as plain joysticks, because another program (Steam, for one) has the pad's
+// second USB interface open: checked by trying to open it. The count grows by one for each such pad SDL reports, and the overlay
+// shows a short note whenever it grows. Unlike the rest of this file, safe to call from any thread.
+uint32_t blocked_switch2_pads();
+
 // Pumps the SDL event queue and translates it into input events and window state. wait: block for up to timeout_ms (-1 =
 // forever) for the first event (used while minimised). Returns the number of SDL events handled.
 int pump_events(bool wait = false, int timeout_ms = -1);

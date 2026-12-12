@@ -1286,7 +1286,8 @@ void mouse_section(UiHost& host, Menu& m) {
 
 // ---- Vibration & haptics ----------------------------------------------------------------------------------------------------------------
 // How the game's HD Rumble value reaches the pad. The backends live in gfx/haptic.cpp: the standard two-motor rumble always
-// works, the DualSense gets real haptics, a Switch Pro Controller gets HD Rumble packets, an Xbox pad its four motors. The state line reports
+// works, the DualSense gets real haptics, a Switch Pro Controller gets HD Rumble packets (a Switch 2 Pro Controller its HD Rumble 2
+// reports), an Xbox pad its four motors. The state line reports
 // what is actually driving the pad, not what was asked for.
 constexpr const char* kHapticNames[] = {"Automatic", "Off", "Standard rumble"};
 constexpr int kHapticCount = 3;
