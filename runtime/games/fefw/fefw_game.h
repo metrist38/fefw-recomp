@@ -15,6 +15,8 @@
 
 #include "nxrt/game.h"
 
+struct Ctx;
+
 void nxrt_register_game_fefw();
 void nxrt_register_game_fefw_core();
 void nxrt_register_game_fefw_data();
@@ -109,8 +111,9 @@ struct WideInfo {
     const char* names[kCounters] = {};
 };
 WideInfo wide_info();
-// Exposed for unit tests (test_fefw_wide.cpp): apply a HUD layout rule or Hub_MiniMap scissor sync to synthetic nn::ui2d::Pane memory.
+// Exposed for unit tests (test_fefw_wide.cpp): apply a HUD layout rule, run the Layout::Load hook, or run Hub_MiniMap scissor sync on synthetic memory.
 bool wide_apply_hud_layout_for_test(const char* layout_name, uint64_t root_pane, float hud_delta);
+bool wide_load_hook_for_test(::Ctx* c, uint64_t module_base, float hud_delta);
 bool wide_sync_minimap_for_test(uint64_t scissor_pane, float hud_delta);
 
 // fefw_mouse.cpp: the game's own Joy-Con 2 mouse controls, read for the log, the tests and the F1 menu

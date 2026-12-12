@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "fefw_game.h"
+#include "nxrt/abi.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(fefw_wide)
@@ -57,6 +58,35 @@ struct alignas(16) FakePane {
 };
 
 bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
+
+// Synthetic libc++ std::string (little-endian default ABI: 24 bytes; LSB of byte 0 == 0 for SSO <= 22 bytes, == 1 for long).
+struct alignas(8) FakeLibcxxString {
+    uint8_t raw[24] = {};
+
+    void set_short(const char* s) {
+        std::memset(raw, 0, sizeof raw);
+        const size_t n = std::strlen(s);
+        raw[0] = static_cast<uint8_t>(n << 1);
+        if (n <= 22) std::memcpy(raw + 1, s, n);
+    }
+
+    void set_long(const char* buf, uint64_t len) {
+        std::memset(raw, 0, sizeof raw);
+        const uint64_t cap_tag = (len + 16) | 1ull;
+        const uint64_t ptr = reinterpret_cast<uint64_t>(buf);
+        std::memcpy(raw + 0, &cap_tag, 8);
+        std::memcpy(raw + 8, &len, 8);
+        std::memcpy(raw + 16, &ptr, 8);
+    }
+};
+
+uint64_t hud_counter_value() {
+    const WideInfo wi = wide_info();
+    for (int i = 0; i < WideInfo::kCounters; ++i) {
+        if (wi.names[i] && std::strcmp(wi.names[i], "wide HUD") == 0) return wi.counts[i];
+    }
+    return 0;
+}
 
 }  // namespace
 
@@ -260,4 +290,130 @@ NXTEST(hub_minimap_dynamic_corner_vs_centre_sync) {
     part_top.add_child(part_scissor);
     CHECK(!wide_sync_minimap_for_test(part_scissor.addr(), kDelta));
     CHECK(near(part_root.tx(), 0.0f));
+}
+
+NXTEST(load_hook_parses_short_long_names_and_checks_caller) {
+    constexpr uint64_t kBase = 0x7100000000ull;
+    constexpr uint64_t kLayoutLoadProjRet = 0x1389e9cull;
+    constexpr float kDelta = 330.0f;
+
+    // Synthetic layout wrapper (RootPane pointer at +0xb0, DrawInfo passed in x0 at +0x100) and Layout::Load stack frame (name at x29 - 0x30).
+    alignas(16) uint8_t wrapper[0x120] = {};
+    alignas(16) uint8_t stack_frame[0x60] = {};
+    auto make_ctx = [&](FakePane& root, const FakeLibcxxString& name, uint64_t lr_val) {
+        const uint64_t root_addr = root.addr();
+        std::memcpy(wrapper + 0xb0, &root_addr, 8);
+        std::memcpy(stack_frame, name.raw, sizeof name.raw);
+        ::Ctx c = {};
+        c.x[0] = reinterpret_cast<uint64_t>(wrapper) + 0x100;
+        c.x[29] = reinterpret_cast<uint64_t>(stack_frame) + 0x30;
+        c.x[30] = lr_val;
+        return c;
+    };
+
+    // 1. Short SSO .bflyt name (len 17 <= 22) from Layout::Load shifts Hub_MiniMap right and increments the wide HUD counter.
+    {
+        FakePane root("RootPane", 0.0f, 1920.0f, 1080.0f);
+        FakeLibcxxString s;
+        s.set_short("Hub_MiniMap.bflyt");
+        ::Ctx c = make_ctx(root, s, kBase + kLayoutLoadProjRet);
+        const uint64_t before = hud_counter_value();
+        CHECK(wide_load_hook_for_test(&c, kBase, kDelta));
+        CHECK(near(root.tx(), +kDelta));
+        CHECK((root.flag() & 0x10) != 0);
+        CHECK(hud_counter_value() == before + 1);
+    }
+
+    // 2. Long heap .bflyt name (len 27 > 22) strips .bflyt and shifts Battle_UnitInfoSimple left.
+    {
+        FakePane root("RootPane", 0.0f, 1920.0f, 1080.0f);
+        const char long_name[] = "Battle_UnitInfoSimple.bflyt";
+        FakeLibcxxString s;
+        s.set_long(long_name, std::strlen(long_name));
+        ::Ctx c = make_ctx(root, s, kBase + kLayoutLoadProjRet);
+        const uint64_t before = hud_counter_value();
+        CHECK(wide_load_hook_for_test(&c, kBase, kDelta));
+        CHECK(near(root.tx(), -kDelta));
+        CHECK((root.flag() & 0x10) != 0);
+        CHECK(hud_counter_value() == before + 1);
+    }
+
+    // 3. Long heap .bflyt name for animated multi-corner Battle_UnitInfoDetail sets RootPane width and child parent_h_origin.
+    {
+        FakePane root("RootPane", 0.0f, 1920.0f, 1080.0f);
+        FakePane left("Left", -16.0f);
+        FakePane right("Right", 692.0f);
+        root.add_child(left);
+        root.add_child(right);
+        const char long_name[] = "Battle_UnitInfoDetail.bflyt";
+        FakeLibcxxString s;
+        s.set_long(long_name, std::strlen(long_name));
+        ::Ctx c = make_ctx(root, s, kBase + kLayoutLoadProjRet);
+        CHECK(wide_load_hook_for_test(&c, kBase, kDelta));
+        CHECK(near(root.tx(), 0.0f));
+        CHECK(near(root.w(), 2.0f * kDelta));
+        CHECK(left.parent_h() == 1);
+        CHECK(right.parent_h() == 2);
+    }
+
+    // 4. Unrelated caller (wrong LR) must be ignored even when stack and wrapper hold a curated HUD layout.
+    {
+        FakePane root("RootPane", 0.0f, 1920.0f, 1080.0f);
+        FakeLibcxxString s;
+        s.set_short("Hub_MiniMap.bflyt");
+        ::Ctx c = make_ctx(root, s, kBase + kLayoutLoadProjRet + 4);
+        const uint64_t before = hud_counter_value();
+        CHECK(!wide_load_hook_for_test(&c, kBase, kDelta));
+        CHECK(near(root.tx(), 0.0f));
+        CHECK(root.flag() == 0);
+        CHECK(hud_counter_value() == before);
+    }
+
+    // 5. Non-HUD long .bflyt name from Layout::Load must stay untouched at 16:9.
+    {
+        FakePane root("RootPane", 0.0f, 1920.0f, 1080.0f);
+        const char non_hud[] = "Common_SystemMenu_Top.bflyt";
+        FakeLibcxxString s;
+        s.set_long(non_hud, std::strlen(non_hud));
+        ::Ctx c = make_ctx(root, s, kBase + kLayoutLoadProjRet);
+        const uint64_t before = hud_counter_value();
+        CHECK(!wide_load_hook_for_test(&c, kBase, kDelta));
+        CHECK(near(root.tx(), 0.0f));
+        CHECK(hud_counter_value() == before);
+    }
+
+    // 6. Malformed libc++ strings (empty SSO, invalid SSO length > 22, null long pointer, oversized long length) fail closed.
+    {
+        FakePane root("RootPane", 0.0f, 1920.0f, 1080.0f);
+        FakeLibcxxString empty_sso;
+        ::Ctx c = make_ctx(root, empty_sso, kBase + kLayoutLoadProjRet);
+        CHECK(!wide_load_hook_for_test(&c, kBase, kDelta));
+
+        FakeLibcxxString bad_sso;
+        bad_sso.raw[0] = static_cast<uint8_t>(23u << 1);
+        c = make_ctx(root, bad_sso, kBase + kLayoutLoadProjRet);
+        CHECK(!wide_load_hook_for_test(&c, kBase, kDelta));
+
+        FakeLibcxxString null_long;
+        null_long.set_long(nullptr, 17);
+        c = make_ctx(root, null_long, kBase + kLayoutLoadProjRet);
+        CHECK(!wide_load_hook_for_test(&c, kBase, kDelta));
+
+        const char long_name[] = "Battle_UnitInfoSimple.bflyt";
+        FakeLibcxxString huge_long;
+        huge_long.set_long(long_name, 300);
+        c = make_ctx(root, huge_long, kBase + kLayoutLoadProjRet);
+        CHECK(!wide_load_hook_for_test(&c, kBase, kDelta));
+        CHECK(near(root.tx(), 0.0f));
+    }
+
+    // 7. Disabled HUD (delta == 0) is a no-op even for a valid caller and curated layout.
+    {
+        FakePane root("RootPane", 0.0f, 1920.0f, 1080.0f);
+        FakeLibcxxString s;
+        s.set_short("Hub_MiniMap.bflyt");
+        ::Ctx c = make_ctx(root, s, kBase + kLayoutLoadProjRet);
+        CHECK(!wide_load_hook_for_test(&c, kBase, 0.0f));
+        CHECK(near(root.tx(), 0.0f));
+    }
 }

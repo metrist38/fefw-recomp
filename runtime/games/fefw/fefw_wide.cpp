@@ -385,24 +385,27 @@ bool sync_hub_minimap(uint64_t scissor_pane, float delta) {
     return false;
 }
 
-void maybe_widen_hud_on_load(::Ctx* c, const Wide& w) {
-    if (!w.hud_enabled && !w.hud_log_all) return;
-    if (c->x[30] != w.base + kLayoutLoadProjRet) return;
-    if (c->x[0] < kLayoutDrawInfoOff || c->x[29] < kLayoutLoadNameFpOff) return;
+bool maybe_widen_hud_on_load(::Ctx* c, const Wide& w) {
+    if (!w.hud_enabled && !w.hud_log_all) return false;
+    if (c->x[30] != w.base + kLayoutLoadProjRet) return false;
+    if (c->x[0] < kLayoutDrawInfoOff || c->x[29] < kLayoutLoadNameFpOff) return false;
     const uint64_t wrapper = c->x[0] - kLayoutDrawInfoOff;
-    if (!mem::is_mapped(wrapper + kLayoutRootPaneOff, 8)) return;
+    if (!mem::is_mapped(wrapper + kLayoutRootPaneOff, 8)) return false;
     const uint64_t root = rdv<uint64_t>(wrapper + kLayoutRootPaneOff);
     std::string name;
-    if (!read_libcxx_string(c->x[29] - kLayoutLoadNameFpOff, &name)) return;
+    if (!read_libcxx_string(c->x[29] - kLayoutLoadNameFpOff, &name)) return false;
     if (name.size() > 6 && name.compare(name.size() - 6, 6, ".bflyt") == 0) name.resize(name.size() - 6);
     if (w.hud_enabled && apply_hud_layout(name.c_str(), root, w.hud_delta)) {
         first(kCHud);
         char detail[96];
         std::snprintf(detail, sizeof detail, "widened by %.1f layout units (%s)", static_cast<double>(w.hud_delta), w.hud_mode);
         log_hud_once(name, detail);
-    } else if (w.hud_log_all) {
+        return true;
+    }
+    if (w.hud_log_all) {
         log_hud_once(name, "kept at 16:9");
     }
+    return false;
 }
 
 void hook_projection(::Ctx* c, uint64_t, void*) {
@@ -872,6 +875,16 @@ WideInfo wide_info() {
 
 bool wide_apply_hud_layout_for_test(const char* layout_name, uint64_t root_pane, float hud_delta) {
     return apply_hud_layout(layout_name, root_pane, hud_delta);
+}
+
+bool wide_load_hook_for_test(::Ctx* c, uint64_t module_base, float hud_delta) {
+    if (!c) return false;
+    Wide w;
+    w.base = module_base;
+    w.hud_delta = hud_delta;
+    w.hud_enabled = hud_delta > 0.5f;
+    w.hud_mode = "test";
+    return maybe_widen_hud_on_load(c, w);
 }
 
 bool wide_sync_minimap_for_test(uint64_t scissor_pane, float hud_delta) {
