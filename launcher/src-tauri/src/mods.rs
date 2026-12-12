@@ -81,6 +81,8 @@ pub struct ModEntry {
     pub needs_rebuild: bool,
     /// Validation error from `exefs/*.sites`, if any.
     pub sites_error: Option<String>,
+    /// Incompatible emulator-only Switch NSO filenames inside `exefs/` (e.g. `sdk`, `subsdk9`), when Set up would reject the mod.
+    pub switch_nso_files: Vec<String>,
     /// Enabled mods that load later and override files in this mod.
     pub overridden_by: Vec<ConflictGroup>,
     /// Earlier enabled mods whose files this mod overrides.
@@ -249,11 +251,14 @@ struct ExefsInfo {
     has_patch: bool,
     has_sites: bool,
     newest_patch_mtime: Option<SystemTime>,
+    switch_nso_files: Vec<String>,
 }
 
-fn inspect_exefs(dir: &Path) -> ExefsInfo {
-    let mut info = ExefsInfo { has_dll: false, has_patch: false, has_sites: false, newest_patch_mtime: None };
+fn inspect_exefs(dir: &Path, main_bid: &str) -> ExefsInfo {
+    let mut info = ExefsInfo { has_dll: false, has_patch: false, has_sites: false, newest_patch_mtime: None, switch_nso_files: Vec::new() };
     let Ok(rd) = fs::read_dir(dir.join("exefs")) else { return info };
+    let mut has_matching_patch = false;
+    let mut nso_files = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
         if !p.is_file() {
@@ -264,6 +269,9 @@ fn inspect_exefs(dir: &Path) -> ExefsInfo {
             "dll" => info.has_dll = true,
             "ips" | "pchtxt" => {
                 info.has_patch = true;
+                if setup::patch_matches_build(&p, main_bid) {
+                    has_matching_patch = true;
+                }
                 if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
                     if info.newest_patch_mtime.is_none_or(|cur| m > cur) {
                         info.newest_patch_mtime = Some(m);
@@ -271,8 +279,18 @@ fn inspect_exefs(dir: &Path) -> ExefsInfo {
                 }
             }
             "sites" => info.has_sites = true,
-            _ => {}
+            _ => {
+                if setup::is_switch_nso_file(&p) {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        nso_files.push(name.to_string());
+                    }
+                }
+            }
         }
+    }
+    if !nso_files.is_empty() && (has_matching_patch || !info.has_dll) {
+        nso_files.sort_by_key(|s| s.to_ascii_lowercase());
+        info.switch_nso_files = nso_files;
     }
     info
 }
@@ -349,6 +367,7 @@ pub fn list_mods(game_dir: &Path, setup_paths: Option<&Paths>) -> ModsSnapshot {
     let discovered = discover_mods(&mods_dir);
 
     let header = setup_paths.and_then(setup::main_header);
+    let main_bid = header.as_ref().map(|h| h.0.as_str()).unwrap_or("");
     let exe_path = setup_paths.map(|p| p.exe());
     let exe_exists = exe_path.as_ref().is_some_and(|p| p.is_file());
     let exe_mtime = exe_path.as_ref().and_then(|p| fs::metadata(p).ok().and_then(|m| m.modified().ok()));
@@ -366,7 +385,7 @@ pub fn list_mods(game_dir: &Path, setup_paths: Option<&Paths>) -> ModsSnapshot {
 
     for (idx, dm) in discovered.into_iter().enumerate() {
         let has_romfs = dm.path.join("romfs").is_dir();
-        let exefs = inspect_exefs(&dm.path);
+        let exefs = inspect_exefs(&dm.path, main_bid);
         let manifest = read_manifest(&dm.path);
         let name = non_empty(manifest.name).unwrap_or_else(|| display_name_from_folder(&dm.folder));
 
@@ -421,6 +440,7 @@ pub fn list_mods(game_dir: &Path, setup_paths: Option<&Paths>) -> ModsSnapshot {
             thumb_data_url: read_thumb_data_url(&dm.path),
             needs_rebuild,
             sites_error,
+            switch_nso_files: exefs.switch_nso_files,
             overridden_by: Vec::new(),
             overrides: Vec::new(),
         });
@@ -794,6 +814,37 @@ mod tests {
         let leftovers: Vec<_> =
             fs::read_dir(&mods).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".fefw-reorder-")).collect();
         assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn flags_emulator_only_switch_nso_mods() {
+        let base = mktemp("switch_nso");
+        let mods = base.join("mods");
+
+        // Emulator mod: exefs/sdk + .ips
+        let emu = mods.join("Customizer/exefs");
+        fs::create_dir_all(&emu).unwrap();
+        fs::write(emu.join("sdk"), b"NSO0").unwrap();
+        fs::write(emu.join("DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips"), b"IPS32EEOF").unwrap();
+
+        // Standalone NSO mod (exefs/subsdk9, no .dll)
+        let sky = mods.join("SkylineMod/exefs");
+        fs::create_dir_all(&sky).unwrap();
+        fs::write(sky.join("subsdk9"), b"NSO0").unwrap();
+
+        // Dual-format mod (.dll + subsdk9, no main patch): allowed
+        let dual = mods.join("DualMod/exefs");
+        fs::create_dir_all(&dual).unwrap();
+        fs::write(dual.join("subsdk9"), b"NSO0").unwrap();
+        fs::write(dual.join("dual.dll"), b"MZ").unwrap();
+
+        let snap = list_mods(&base, None);
+        let by_folder: HashMap<_, _> = snap.mods.iter().map(|m| (m.folder.as_str(), m)).collect();
+        assert_eq!(by_folder["Customizer"].switch_nso_files, vec!["sdk"]);
+        assert_eq!(by_folder["SkylineMod"].switch_nso_files, vec!["subsdk9"]);
+        assert!(by_folder["DualMod"].switch_nso_files.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

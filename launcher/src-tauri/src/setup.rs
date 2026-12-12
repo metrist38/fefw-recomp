@@ -170,7 +170,7 @@ pub(crate) fn read_site_list(path: &Path) -> Option<(String, Vec<(String, u64)>)
 }
 
 /// A mod's build ID against main's: a prefix of it, the rest zeros (as fefw_build.py bid_matches and the runtime's same_build).
-fn same_build(mod_bid: &str, main_bid: &str) -> bool {
+pub(crate) fn same_build(mod_bid: &str, main_bid: &str) -> bool {
     if main_bid.is_empty() {
         return true;
     }
@@ -414,14 +414,79 @@ fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
 type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64);
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
 
-/// A hash of the files under `mods` that go into the build (exefs/*.ips, *.pchtxt, *.sites: fefw_build.py collect_exefs_patches,
-/// collect_mod_sites): their paths, sizes and modification times. Adding, changing, removing or switching off (renaming) a mod
-/// that has them changes it, so the next check asks fefw_build.py again. It may change for a file the build ignores (another
-/// game version's patch, say); that only costs one more check.
+/// Switch NSO executable filenames that emulators/consoles load from a mod's `exefs/` (fefw_build.py `SWITCH_NSO_RE`).
+pub(crate) fn is_switch_nso_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let low = name.to_ascii_lowercase();
+    matches!(low.as_str(), "main" | "sdk" | "rtld")
+        || low.strip_prefix("subsdk").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a file in a mod's `exefs/` is a Switch NSO executable (named `main`/`sdk`/`rtld`/`subsdk*` or starting with `NSO0`).
+pub(crate) fn is_switch_nso_file(path: &Path) -> bool {
+    if is_switch_nso_name(path) {
+        return true;
+    }
+    let mut magic = [0u8; 4];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"NSO0"
+}
+
+/// Whether an `.ips` or `.pchtxt` file applies to `main`'s build ID (`""` when unknown: assume it may apply).
+pub(crate) fn patch_matches_build(path: &Path, main_bid: &str) -> bool {
+    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "ips" {
+        return main_bid.is_empty() || path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| same_build(stem, main_bid));
+    }
+    if ext == "pchtxt" {
+        if main_bid.is_empty() {
+            return true;
+        }
+        let Ok(text) = fs::read_to_string(path) else { return true };
+        let mut bid: Option<&str> = None;
+        let mut enabled = false;
+        let mut has_patch = false;
+        for raw in text.lines() {
+            let line = raw.split("//").next().unwrap_or("").trim().trim_start_matches('\u{feff}');
+            if line.is_empty() {
+                continue;
+            }
+            let low = line.to_ascii_lowercase();
+            if low.starts_with("@nsobid-") {
+                bid = Some(line[8..].trim());
+            } else if low == "@stop" {
+                break;
+            } else if low == "@enabled" {
+                enabled = true;
+            } else if low == "@disabled" {
+                enabled = false;
+            } else if !low.starts_with('@') && enabled {
+                let mut parts = line.split_whitespace();
+                if let (Some(addr), Some(_)) = (parts.next(), parts.next()) {
+                    if addr.len() == 8 && addr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        has_patch = true;
+                    }
+                }
+            }
+        }
+        return match bid {
+            Some(b) => has_patch && same_build(b, main_bid),
+            None => true,
+        };
+    }
+    false
+}
+
+/// A hash of the files under `mods` that go into the build (exefs/*.ips, *.pchtxt, *.sites, and Switch NSO executables that
+/// fefw_build.py collect_exefs_patches rejects: main, sdk, rtld, subsdk*): their paths, sizes and modification times. Adding,
+/// changing, removing or switching off (renaming) a mod that has them changes it, so the next check asks fefw_build.py again. It
+/// may change for a file the build ignores (another game version's patch, say); that only costs one more check.
 fn mods_fingerprint(mods: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     fn walk(dir: &Path, depth: u32, out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>) {
         let Ok(rd) = fs::read_dir(dir) else { return };
+        let in_exefs = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("exefs"));
+        let mut has_nso = false;
+        let mut dlls = Vec::new();
         for e in rd.flatten() {
             let path = e.path();
             let Ok(ft) = e.file_type() else { continue };
@@ -431,12 +496,25 @@ fn mods_fingerprint(mods: &Path) -> u64 {
                 }
                 continue;
             }
-            let in_exefs = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("exefs"));
+            if !in_exefs {
+                continue;
+            }
             let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-            if in_exefs && matches!(ext.as_str(), "ips" | "pchtxt" | "sites") {
+            let is_nso = is_switch_nso_name(&path);
+            if matches!(ext.as_str(), "ips" | "pchtxt" | "sites") || is_nso {
+                if is_nso {
+                    has_nso = true;
+                }
                 let m = e.metadata().ok();
                 out.push((path.to_string_lossy().into_owned(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok())));
+            } else if ext == "dll" {
+                let m = e.metadata().ok();
+                dlls.push((path.to_string_lossy().into_owned(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok())));
             }
+        }
+        // A dual-format mod (Switch NSO + PC recomp DLL) is accepted only while its DLL is present, so track DLLs alongside NSOs.
+        if has_nso {
+            out.extend(dlls);
         }
     }
     let mut files = Vec::new();
@@ -1462,8 +1540,20 @@ mod tests {
         fs::write(exefs.join("60fps.pchtxt"), "@nsobid-0000").unwrap();
         assert_ne!(mods_fingerprint(&dir), one, "a patch changed");
         let changed = mods_fingerprint(&dir);
+        fs::write(exefs.join("sdk"), "NSO0").unwrap();
+        let with_nso = mods_fingerprint(&dir);
+        assert_ne!(with_nso, changed, "a Switch NSO executable added");
+        fs::write(exefs.join("mod.dll"), "MZ").unwrap();
+        assert_ne!(mods_fingerprint(&dir), with_nso, "a DLL alongside a Switch NSO changes the fingerprint");
+        let with_dll = mods_fingerprint(&dir);
         fs::rename(dir.join("fps"), dir.join("-fps")).unwrap();
-        assert_ne!(mods_fingerprint(&dir), changed, "a mod switched off");
+        assert_ne!(mods_fingerprint(&dir), with_dll, "a mod switched off");
+        // Pure DLL mod (no NSO) does not change the build fingerprint.
+        let dll_only = dir.join("pure").join("exefs");
+        fs::create_dir_all(&dll_only).unwrap();
+        let before_dll = mods_fingerprint(&dir);
+        fs::write(dll_only.join("pure.dll"), "MZ").unwrap();
+        assert_eq!(mods_fingerprint(&dir), before_dll, "a pure DLL mod does not trigger a rebuild check");
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mods_fingerprint(&dir), mods_fingerprint(&dir.join("missing")), "no mods folder");
     }

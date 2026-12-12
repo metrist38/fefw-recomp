@@ -1022,6 +1022,7 @@ mod tests {
                     thumb_data_url: Some("x".repeat(60)),
                     needs_rebuild: false,
                     sites_error: None,
+                    switch_nso_files: vec![],
                     overridden_by: vec![],
                     overrides: vec![],
                 })

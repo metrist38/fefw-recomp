@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::mods::ModSource;
-use crate::setup::PROGRAM_ID;
+use crate::setup::{self, PROGRAM_ID};
 
 const MAX_ARCHIVE_FILES: usize = 100_000;
 const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
@@ -163,6 +163,8 @@ pub struct InstallCandidate {
     pub has_dll: bool,
     pub has_patch: bool,
     pub has_sites: bool,
+    /// Incompatible Switch NSO filenames in `exefs/` (e.g. `sdk`, `subsdk9`), when Set up would reject the mod.
+    pub switch_nso_files: Vec<String>,
     pub file_count: u64,
     pub size_bytes: u64,
     pub version: Option<String>,
@@ -175,6 +177,7 @@ pub struct InstallPreview {
     pub session_id: String,
     pub source_name: String,
     pub has_any_dll: bool,
+    pub has_any_switch_nso: bool,
     pub candidates: Vec<InstallCandidate>,
 }
 
@@ -646,10 +649,11 @@ fn dir_stats(dir: &Path) -> (u64, u64) {
     (files, bytes)
 }
 
-fn inspect_exefs_flags(dir: &Path) -> (bool, bool, bool) {
-    let Some(exefs) = find_child_dir_ci(dir, "exefs") else { return (false, false, false) };
-    let Ok(rd) = fs::read_dir(exefs) else { return (false, false, false) };
+fn inspect_exefs_flags(dir: &Path) -> (bool, bool, bool, Vec<String>) {
+    let Some(exefs) = find_child_dir_ci(dir, "exefs") else { return (false, false, false, Vec::new()) };
+    let Ok(rd) = fs::read_dir(exefs) else { return (false, false, false, Vec::new()) };
     let (mut dll, mut patch, mut sites) = (false, false, false);
+    let mut nso_files = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
         if !p.is_file() {
@@ -660,10 +664,22 @@ fn inspect_exefs_flags(dir: &Path) -> (bool, bool, bool) {
             "dll" => dll = true,
             "ips" | "pchtxt" => patch = true,
             "sites" => sites = true,
-            _ => {}
+            _ => {
+                if setup::is_switch_nso_file(&p) {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        nso_files.push(name.to_string());
+                    }
+                }
+            }
         }
     }
-    (dll, patch, sites)
+    let switch_nso_files = if !nso_files.is_empty() && (patch || !dll) {
+        nso_files.sort_by_key(|s| s.to_ascii_lowercase());
+        nso_files
+    } else {
+        Vec::new()
+    };
+    (dll, patch, sites, switch_nso_files)
 }
 
 /// Maps normalized lowercase mod stems in `mods_dir` -> existing top-level mod folder name.
@@ -759,6 +775,7 @@ pub fn inspect_source_with_remote(mods_dir: &Path, source: &Path, remote: Option
     let mut cand_map = HashMap::new();
     let mut candidates = Vec::with_capacity(found.len());
     let mut has_any_dll = false;
+    let mut has_any_switch_nso = false;
 
     for (id, dir) in found {
         let manifest: ModManifest = fs::read_to_string(dir.join("mod.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -767,9 +784,12 @@ pub fn inspect_source_with_remote(mods_dir: &Path, source: &Path, remote: Option
         let target_name = sanitize_folder_name(&name);
         let existing_folder = existing.get(&target_name.to_ascii_lowercase()).cloned();
         let has_romfs = find_child_dir_ci(&dir, "romfs").is_some();
-        let (has_dll, has_patch, has_sites) = inspect_exefs_flags(&dir);
+        let (has_dll, has_patch, has_sites, switch_nso_files) = inspect_exefs_flags(&dir);
         if has_dll {
             has_any_dll = true;
+        }
+        if !switch_nso_files.is_empty() {
+            has_any_switch_nso = true;
         }
         let (file_count, size_bytes) = dir_stats(&dir);
 
@@ -783,6 +803,7 @@ pub fn inspect_source_with_remote(mods_dir: &Path, source: &Path, remote: Option
             has_dll,
             has_patch,
             has_sites,
+            switch_nso_files,
             file_count,
             size_bytes,
             version: non_empty(manifest.version),
@@ -812,7 +833,7 @@ pub fn inspect_source_with_remote(mods_dir: &Path, source: &Path, remote: Option
     };
     sessions().lock().unwrap().insert(session_id.clone(), staged_session);
 
-    Ok(InstallPreview { session_id, source_name, has_any_dll, candidates })
+    Ok(InstallPreview { session_id, source_name, has_any_dll, has_any_switch_nso, candidates })
 }
 
 /// Cancels a staged install session and removes its temporary extraction directory.
@@ -1373,6 +1394,36 @@ mod tests {
         )
         .is_err());
         assert!(!other_mods.join("cool-mod").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_flags_emulator_switch_nso_candidates() {
+        let base = mktemp("nso-preview");
+        let mods = base.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+
+        let emu = base.join("customizer");
+        fs::create_dir_all(emu.join("exefs")).unwrap();
+        fs::write(emu.join("exefs/sdk"), b"NSO0").unwrap();
+        fs::write(emu.join("exefs/DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips"), b"IPS32EEOF").unwrap();
+
+        let preview = inspect_source(&mods, &emu).unwrap();
+        assert!(preview.has_any_switch_nso);
+        assert_eq!(preview.candidates[0].switch_nso_files, vec!["sdk"]);
+        cancel_session(&preview.session_id);
+
+        // Dual-format mod (.dll + subsdk9, no patch): not flagged
+        let dual = base.join("dual");
+        fs::create_dir_all(dual.join("exefs")).unwrap();
+        fs::write(dual.join("exefs/subsdk9"), b"NSO0").unwrap();
+        fs::write(dual.join("exefs/dual.dll"), b"MZ").unwrap();
+
+        let dual_preview = inspect_source(&mods, &dual).unwrap();
+        assert!(!dual_preview.has_any_switch_nso);
+        assert!(dual_preview.candidates[0].switch_nso_files.is_empty());
+        cancel_session(&dual_preview.session_id);
 
         let _ = fs::remove_dir_all(&base);
     }
