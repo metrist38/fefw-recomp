@@ -29,6 +29,7 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 bool g_inited = false;
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
+SDL_Cursor* g_cursor = nullptr;   // set_cursor_images' cursor: SDL uses it while it is set, so it lives until replaced (SDL_Quit frees it)
 bool g_borderless_only = false;
 
 struct OpenPad {
@@ -456,6 +457,7 @@ void shutdown() {
         input::gamepad_remove_info(p.id);
     }
     g_pads.clear();
+    g_cursor = nullptr;
     SDL_Quit();
     g_inited = false;
     NXLOG_I(kTag, "shutdown");
@@ -667,6 +669,42 @@ void set_cursor_visible(bool on) {
     if (on == SDL_CursorVisible()) return;
     if (on) SDL_ShowCursor();
     else SDL_HideCursor();
+}
+
+bool set_cursor_images(const uint8_t* const* rgba, const int* sizes, int count, int hot_x, int hot_y) {
+    if (!g_inited) return false;
+    SDL_Cursor* cursor = nullptr;
+    if (count > 0) {
+        SDL_Surface* base = nullptr;
+        bool ok = true;
+        for (int i = 0; i < count && ok; ++i) {
+            const int n = sizes[i];
+            // SDL_PIXELFORMAT_RGBA32 is R, G, B, A bytes in memory whatever the byte order; duplicated so SDL owns the pixels
+            SDL_Surface* view = SDL_CreateSurfaceFrom(n, n, SDL_PIXELFORMAT_RGBA32, const_cast<uint8_t*>(rgba[i]), n * 4);
+            SDL_Surface* img = view ? SDL_DuplicateSurface(view) : nullptr;
+            SDL_DestroySurface(view);
+            if (!img) { ok = false; break; }
+            if (!base) { base = img; continue; }
+            ok = SDL_AddSurfaceAlternateImage(base, img);
+            SDL_DestroySurface(img);   // the base holds its own reference
+        }
+        if (ok && base) cursor = SDL_CreateColorCursor(base, hot_x, hot_y);
+        SDL_DestroySurface(base);
+        if (!cursor) {
+            NXLOG_W(kTag, "set_cursor_images: %s", SDL_GetError());
+            return false;
+        }
+        if (!SDL_SetCursor(cursor)) {
+            NXLOG_W(kTag, "SDL_SetCursor failed: %s", SDL_GetError());
+            SDL_DestroyCursor(cursor);
+            return false;
+        }
+    } else {
+        SDL_SetCursor(SDL_GetDefaultCursor());
+    }
+    if (g_cursor) SDL_DestroyCursor(g_cursor);
+    g_cursor = cursor;
+    return true;
 }
 
 void warp_mouse(float x, float y) {
