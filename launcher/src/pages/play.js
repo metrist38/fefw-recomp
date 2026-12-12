@@ -604,6 +604,7 @@ export async function render(el, ctx) {
     draw();
   });
   ctx.onStatus((s) => {
+    if ((s.seq ?? 0) < (status.seq ?? 0)) return;
     status = s;
     draw();
     if (s.state === 'exited') checkMemory();

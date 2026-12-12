@@ -220,7 +220,7 @@ fn arg_is_game(arg: &[u8], cwd: Option<&Path>, dirs: &[PathBuf]) -> bool {
 
 /// Whether a process's command line (/proc/<pid>/cmdline) names the fefw.exe of one of `dirs`: the game itself, or Wine or Proton
 /// about to start it. `cwd`: the process's working folder, for a name without a full path; unknown, such a name counts.
-pub(crate) fn names_game(cmdline: &[u8], cwd: Option<&Path>, dirs: &[PathBuf]) -> bool {
+fn names_game(cmdline: &[u8], cwd: Option<&Path>, dirs: &[PathBuf]) -> bool {
     cmdline.split(|&b| b == 0).any(|arg| arg_is_game(arg, cwd, dirs))
 }
 
