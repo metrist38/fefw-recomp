@@ -1016,9 +1016,13 @@ async fn pick_mod_archive(app: AppHandle) -> Option<String> {
 async fn inspect_mod_source(app: AppHandle, path: String) -> Result<mod_install::InstallPreview, String> {
     let cfg = load_config(&app);
     let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    let setup_paths = paths(&cfg).ok();
+    let main_bid = setup::main_build_id_for_game(&game_dir, setup_paths.as_ref());
     let mods_dir = game_dir.join("mods");
     let source = PathBuf::from(path);
-    tauri::async_runtime::spawn_blocking(move || mod_install::inspect_source(&mods_dir, &source)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || mod_install::inspect_source_for_build(&mods_dir, &source, &main_bid))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -1074,10 +1078,12 @@ async fn download_remote_mod(
 ) -> Result<mod_install::InstallPreview, String> {
     let cfg = load_config(&app);
     let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    let setup_paths = paths(&cfg).ok();
+    let main_bid = setup::main_build_id_for_game(&game_dir, setup_paths.as_ref());
     let mods_dir = game_dir.join("mods");
     let app_ev = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        mod_browse::download_and_inspect(&mods_dir, &item, &file, |prog| {
+        mod_browse::download_and_inspect(&mods_dir, &item, &file, &main_bid, |prog| {
             let _ = app_ev.emit("mod-download-progress", prog);
         })
     })
