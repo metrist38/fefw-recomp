@@ -18,7 +18,7 @@
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -463,39 +463,87 @@ pub(crate) fn is_switch_nso_file(path: &Path) -> bool {
     fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"NSO0"
 }
 
-/// Whether an IPS / IPS32 patch contains at least one non-empty record (matching fefw_build.py `parse_ips` + `if b:`).
-/// Malformed or truncated files return `true` so they are not silently ignored.
-fn ips_has_nonempty_record(data: &[u8]) -> bool {
-    let (osz, end): (usize, &[u8]) = if data.starts_with(b"IPS32") {
+const MAX_IPS_ZERO_SCAN_BYTES: u64 = 64 * 1024;
+const MAX_PCHTXT_INSPECT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Reads up to `buf.len()` bytes (retrying short reads / EINTR until filled or EOF).
+fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// Whether an IPS / IPS32 patch file contains at least one non-empty record (matching fefw_build.py `parse_ips` + `if b:`).
+/// Streams only record headers (stopping at the first non-empty record or `MAX_IPS_ZERO_SCAN_BYTES`) so huge/untrusted files
+/// never OOM the launcher. Malformed, truncated, or oversized files return `true` so they are not silently ignored.
+fn ips_file_has_nonempty_record(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else { return true };
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 5];
+    if r.read_exact(&mut magic).is_err() {
+        return true;
+    }
+    let (osz, end): (usize, &[u8]) = if &magic == b"IPS32" {
         (4, b"EEOF")
-    } else if data.starts_with(b"PATCH") {
+    } else if &magic == b"PATCH" {
         (3, b"EOF")
     } else {
         return true;
     };
-    let mut p = 5usize;
-    loop {
-        if data.get(p..p + end.len()) == Some(end) && p + end.len() + 3 >= data.len() {
-            return false;
-        }
-        if p + osz + 2 > data.len() {
+    let mut scanned = 5u64;
+    let mut hdr = [0u8; 4];
+    while scanned < MAX_IPS_ZERO_SCAN_BYTES {
+        if r.read_exact(&mut hdr[..osz]).is_err() {
             return true;
         }
-        let size = u16::from_be_bytes([data[p + osz], data[p + osz + 1]]) as usize;
-        p += osz + 2;
-        if size == 0 {
-            if p + 3 > data.len() {
+        scanned += osz as u64;
+        if &hdr[..osz] == end {
+            let mut tail = [0u8; 4];
+            let Ok(n) = read_up_to(&mut r, &mut tail) else { return true };
+            if n <= 3 {
+                return false;
+            }
+            // Offset happened to equal the EOF marker bytes and at least 4 more bytes follow: interpret as a record.
+            let size = u16::from_be_bytes([tail[0], tail[1]]);
+            if size > 0 {
                 return true;
             }
-            let count = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
+            let count = u16::from_be_bytes([tail[2], tail[3]]);
             if count > 0 {
                 return true;
             }
-            p += 3;
-        } else {
+            let mut fill = [0u8; 1];
+            if r.read_exact(&mut fill).is_err() {
+                return true;
+            }
+            scanned += 5;
+            continue;
+        }
+        let mut sz = [0u8; 2];
+        if r.read_exact(&mut sz).is_err() {
+            return true;
+        }
+        scanned += 2;
+        if u16::from_be_bytes(sz) > 0 {
+            return true;
+        }
+        let mut rle = [0u8; 3];
+        if r.read_exact(&mut rle).is_err() {
+            return true;
+        }
+        scanned += 3;
+        if u16::from_be_bytes([rle[0], rle[1]]) > 0 {
             return true;
         }
     }
+    true
 }
 
 /// Whether an `.ips` or `.pchtxt` file applies non-empty patch records to `main`'s build ID (`""` when unknown: match any build ID).
@@ -505,10 +553,18 @@ pub(crate) fn patch_matches_build(path: &Path, main_bid: &str) -> bool {
         if !main_bid.is_empty() && !path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| same_build(stem, main_bid)) {
             return false;
         }
-        return fs::read(path).map_or(true, |data| ips_has_nonempty_record(&data));
+        return ips_file_has_nonempty_record(path);
     }
     if ext == "pchtxt" {
-        let Ok(text) = fs::read_to_string(path) else { return true };
+        let Ok(file) = fs::File::open(path) else { return true };
+        let mut raw_bytes = Vec::new();
+        if file.take(MAX_PCHTXT_INSPECT_BYTES + 1).read_to_end(&mut raw_bytes).is_err() {
+            return true;
+        }
+        if raw_bytes.len() as u64 > MAX_PCHTXT_INSPECT_BYTES {
+            return true;
+        }
+        let text = String::from_utf8_lossy(&raw_bytes);
         let mut bid: Option<&str> = None;
         let mut enabled = false;
         let mut has_patch = false;
@@ -1653,6 +1709,26 @@ mod tests {
         let empty_ips = dir.join(format!("{main_bid}.ips"));
         fs::write(&empty_ips, b"IPS32EEOF").unwrap();
         assert!(!patch_matches_build(&empty_ips, main_bid), "empty matching IPS32 does not apply");
+
+        let zero_rle_ips = dir.join(format!("{main_bid}0000.ips"));
+        let mut zbytes = b"IPS32".to_vec();
+        zbytes.extend_from_slice(&0x110u32.to_be_bytes());
+        zbytes.extend_from_slice(&0u16.to_be_bytes()); // RLE
+        zbytes.extend_from_slice(&0u16.to_be_bytes()); // count = 0
+        zbytes.push(0xAA);
+        zbytes.extend_from_slice(b"EEOF");
+        fs::write(&zero_rle_ips, &zbytes).unwrap();
+        assert!(!patch_matches_build(&zero_rle_ips, main_bid), "zero-count RLE IPS32 does not apply");
+
+        let nonempty_rle_ips = dir.join(format!("{main_bid}00000000.ips"));
+        let mut rbytes = b"IPS32".to_vec();
+        rbytes.extend_from_slice(&0x110u32.to_be_bytes());
+        rbytes.extend_from_slice(&0u16.to_be_bytes()); // RLE
+        rbytes.extend_from_slice(&4u16.to_be_bytes()); // count = 4
+        rbytes.push(0x00);
+        rbytes.extend_from_slice(b"EEOF");
+        fs::write(&nonempty_rle_ips, &rbytes).unwrap();
+        assert!(patch_matches_build(&nonempty_rle_ips, main_bid), "non-empty RLE IPS32 applies");
 
         let nonempty_ips = dir.join(format!("{main_bid}000000000000000000000000.ips"));
         let mut bytes = b"IPS32".to_vec();
