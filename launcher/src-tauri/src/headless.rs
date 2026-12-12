@@ -196,29 +196,38 @@ fn wine_dir_is(drive: char, rest: &str, dirs: &[PathBuf]) -> bool {
     })
 }
 
+fn arg_is_game(arg: &[u8], cwd: Option<&Path>, dirs: &[PathBuf]) -> bool {
+    let raw = String::from_utf8_lossy(arg);
+    let arg = raw.trim().trim_matches('"').replace('\\', "/");
+    let (folder, name) = arg.rsplit_once('/').unwrap_or(("", &arg));
+    if !name.eq_ignore_ascii_case("fefw.exe") {
+        return false;
+    }
+    let mut chars = folder.chars();
+    if let (Some(drive @ ('a'..='z' | 'A'..='Z')), Some(':')) = (chars.next(), chars.next()) {
+        return wine_dir_is(drive, chars.as_str().trim_start_matches('/'), dirs);
+    }
+    let folder = if arg.starts_with('/') {
+        Path::new("/").join(folder.trim_start_matches('/'))
+    } else {
+        match cwd {
+            Some(c) => c.join(folder),
+            None => return true,
+        }
+    };
+    dirs.iter().any(|d| same_dir(&folder, d))
+}
+
 /// Whether a process's command line (/proc/<pid>/cmdline) names the fefw.exe of one of `dirs`: the game itself, or Wine or Proton
 /// about to start it. `cwd`: the process's working folder, for a name without a full path; unknown, such a name counts.
-fn names_game(cmdline: &[u8], cwd: Option<&Path>, dirs: &[PathBuf]) -> bool {
-    cmdline.split(|&b| b == 0).any(|arg| {
-        let arg = String::from_utf8_lossy(arg).replace('\\', "/");
-        let (folder, name) = arg.rsplit_once('/').unwrap_or(("", &arg));
-        if !name.eq_ignore_ascii_case("fefw.exe") {
-            return false;
-        }
-        let mut chars = folder.chars();
-        if let (Some(drive @ ('a'..='z' | 'A'..='Z')), Some(':')) = (chars.next(), chars.next()) {
-            return wine_dir_is(drive, chars.as_str().trim_start_matches('/'), dirs);
-        }
-        let folder = if arg.starts_with('/') {
-            Path::new("/").join(folder.trim_start_matches('/'))
-        } else {
-            match cwd {
-                Some(c) => c.join(folder),
-                None => return true,
-            }
-        };
-        dirs.iter().any(|d| same_dir(&folder, d))
-    })
+pub(crate) fn names_game(cmdline: &[u8], cwd: Option<&Path>, dirs: &[PathBuf]) -> bool {
+    cmdline.split(|&b| b == 0).any(|arg| arg_is_game(arg, cwd, dirs))
+}
+
+/// Whether a process's argv[0] is itself the fefw.exe of one of `dirs` (the game process under Wine/Proton, not a wrapper script).
+#[cfg(target_os = "linux")]
+pub(crate) fn is_game_exe(cmdline: &[u8], cwd: Option<&Path>, dirs: &[PathBuf]) -> bool {
+    cmdline.split(|&b| b == 0).next().is_some_and(|arg0| arg_is_game(arg0, cwd, dirs))
 }
 
 /// Windows: a running program's file cannot be opened for writing (a sharing violation). Nothing is written.
@@ -1102,6 +1111,16 @@ mod tests {
         assert!(!runs("less\0/home/p/games/fefw/fefw.log\0", None));
         assert!(!runs("cmake\0--target\0not-fefw.exe\0", None));
         assert!(!runs("", None));
+        #[cfg(target_os = "linux")]
+        {
+            let exe = |cmdline: &str, cwd: Option<&str>| is_game_exe(cmdline.as_bytes(), cwd.map(Path::new), &dirs);
+            assert!(exe("Z:\\home\\p\\games\\fefw\\fefw.exe\0", None));
+            assert!(exe("\"Z:\\home\\p\\games\\fefw\\fefw.exe\"\0", None));
+            assert!(exe("S:\\p\\games\\fefw\\FEFW.EXE\0", None));
+            assert!(!exe("python3\0/p/proton\0waitforexitandrun\0/home/p/games/fefw/fefw.exe\0", None));
+            assert!(!exe("c:\\windows\\system32\\steam.exe\0/home/p/games/fefw/fefw.exe\0", None));
+            assert!(!exe("", None));
+        }
     }
 
     #[cfg(unix)]

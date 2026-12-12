@@ -885,8 +885,13 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn stop_game(app: AppHandle) -> Result<(), String> {
+    play::stop(&app)
+}
+
+#[tauri::command]
 fn game_status(state: State<play::PlayState>) -> play::Status {
-    state.0.lock().unwrap().clone()
+    state.status()
 }
 
 #[tauri::command]
@@ -1154,7 +1159,7 @@ fn start_update(
     if setup_state.progress.lock().unwrap().state == "running" {
         return Err("Setup is running. Wait for it or pause it first.".into());
     }
-    if play_state.0.lock().unwrap().state == "running" {
+    if play_state.is_running() {
         return Err("The game is running. Close it first.".into());
     }
     let lock;
@@ -1434,6 +1439,7 @@ fn main() {
             start_setup,
             cancel_setup,
             play,
+            stop_game,
             platform,
             lsfg_status,
             open_lsfg_install,

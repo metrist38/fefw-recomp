@@ -5,8 +5,8 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Files the launcher may open for the player, by name, inside the run folder (the runtime writes the reports next to the log).
@@ -23,6 +23,10 @@ pub struct ReportFile {
 pub struct Status {
     /// "idle", "running" or "exited"
     pub state: String,
+    /// true after the player clicked Stop while the game is still shutting down
+    pub stopping: bool,
+    /// true when the finished run was stopped from the launcher
+    pub stopped: bool,
     pub code: Option<i32>,
     pub crashed: bool,
     pub files: Vec<ReportFile>,
@@ -31,16 +35,145 @@ pub struct Status {
 
 impl Default for Status {
     fn default() -> Self {
-        Status { state: "idle".into(), code: None, crashed: false, files: vec![], message: String::new() }
+        Status { state: "idle".into(), stopping: false, stopped: false, code: None, crashed: false, files: vec![], message: String::new() }
     }
 }
 
-#[derive(Default)]
-pub struct PlayState(pub Mutex<Status>);
+/// How long Stop waits for a clean shutdown (saving controls.ini and flushing the pipeline cache) before force-terminating.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
-fn set_status(app: &AppHandle, s: Status) {
-    *app.state::<PlayState>().0.lock().unwrap() = s.clone();
-    let _ = app.emit("game-status", s);
+struct StopTarget {
+    run_id: u64,
+    pid: u32,
+    dirs: Vec<PathBuf>,
+}
+
+struct Running {
+    run_id: u64,
+    pid: Option<u32>,
+    dirs: Vec<PathBuf>,
+    stop_requested: bool,
+    exited: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    status: Status,
+    running: Option<Running>,
+    next_run_id: u64,
+}
+
+#[derive(Default)]
+struct Shared {
+    inner: Mutex<Inner>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn begin_run(&self, dirs: Vec<PathBuf>) -> Result<(u64, Status), String> {
+        let mut g = self.inner.lock().unwrap();
+        if g.status.state == "running" {
+            return Err("The game is already running.".into());
+        }
+        g.next_run_id += 1;
+        let run_id = g.next_run_id;
+        let status = Status { state: "running".into(), message: "Starting fefw.exe...".into(), ..Default::default() };
+        g.status = status.clone();
+        g.running = Some(Running { run_id, pid: None, dirs, stop_requested: false, exited: false });
+        Ok((run_id, status))
+    }
+
+    fn record_spawn(&self, run_id: u64, pid: u32) -> (Option<Status>, Option<Vec<PathBuf>>) {
+        let mut g = self.inner.lock().unwrap();
+        let Some(r) = g.running.as_mut().filter(|r| r.run_id == run_id) else {
+            return (None, None);
+        };
+        r.pid = Some(pid);
+        if r.stop_requested {
+            return (None, Some(r.dirs.clone()));
+        }
+        let status = Status { state: "running".into(), message: format!("fefw.exe started (process {pid})"), ..Default::default() };
+        g.status = status.clone();
+        (Some(status), None)
+    }
+
+    fn request_stop(&self) -> (Option<Status>, Option<StopTarget>) {
+        let mut g = self.inner.lock().unwrap();
+        let Some(r) = g.running.as_mut() else {
+            return (None, None);
+        };
+        if r.exited || r.stop_requested {
+            return (None, None);
+        }
+        r.stop_requested = true;
+        let target = r.pid.map(|pid| StopTarget { run_id: r.run_id, pid, dirs: r.dirs.clone() });
+        let status = Status { state: "running".into(), stopping: true, message: "Stopping fefw.exe...".into(), ..Default::default() };
+        g.status = status.clone();
+        (Some(status), target)
+    }
+
+    /// Marks the child process as reaped so any stop escalation thread wakes up immediately without touching a reused PID,
+    /// while keeping `status.state == "running"` until post-exit log snapshotting finishes.
+    fn mark_exited(&self, run_id: u64) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let mut stopped = false;
+        if let Some(r) = g.running.as_mut().filter(|r| r.run_id == run_id) {
+            r.exited = true;
+            r.pid = None;
+            stopped = r.stop_requested;
+        }
+        self.changed.notify_all();
+        stopped
+    }
+
+    fn finish_run(&self, run_id: u64, status: Status) {
+        let mut g = self.inner.lock().unwrap();
+        if g.running.as_ref().is_some_and(|r| r.run_id == run_id) {
+            g.running = None;
+        }
+        g.status = status;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to `timeout` for `run_id`'s process to exit. Returns `true` if it has exited, `false` if still running.
+    fn wait_for_exit(&self, run_id: u64, timeout: Duration) -> bool {
+        let still_alive = |inner: &Inner| inner.running.as_ref().is_some_and(|r| r.run_id == run_id && !r.exited);
+        let mut g = self.inner.lock().unwrap();
+        if !still_alive(&g) {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        while still_alive(&g) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, res) = self.changed.wait_timeout(g, rem).unwrap();
+            g = next;
+            if res.timed_out() {
+                return !still_alive(&g);
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PlayState(Arc<Shared>);
+
+impl PlayState {
+    pub fn status(&self) -> Status {
+        self.0.inner.lock().unwrap().status.clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.0.inner.lock().unwrap().status.state == "running"
+    }
 }
 
 pub(crate) fn report_files(dir: &Path, started: SystemTime) -> Vec<ReportFile> {
@@ -383,7 +516,8 @@ pub fn start(
     report_opts: crate::report::Options,
     pad_volume: Option<PathBuf>,
 ) -> Result<(), String> {
-    if app.state::<PlayState>().0.lock().unwrap().state == "running" {
+    let play_state = app.state::<PlayState>().inner().clone();
+    if play_state.is_running() {
         return Err("The game is already running.".into());
     }
     if !exe.is_file() {
@@ -401,7 +535,15 @@ pub fn start(
     let dir = game_dir.to_path_buf();
     let exe = exe.to_path_buf();
     let launcher_dir = launcher_dir.to_path_buf();
-    set_status(app, Status { state: "running".into(), message: "Starting fefw.exe...".into(), ..Default::default() });
+    let mut dirs = vec![dir.clone()];
+    if let Some(exe_dir) = exe.parent() {
+        if !dirs.iter().any(|d| same_dir(d, exe_dir)) {
+            dirs.push(exe_dir.to_path_buf());
+        }
+    }
+    let shared = Arc::clone(&play_state.0);
+    let (run_id, starting_status) = shared.begin_run(dirs)?;
+    let _ = app.emit("game-status", starting_status);
     std::thread::spawn(move || {
         let mut cmd = exe_command(&exe, &dir, &runner, &extra_env);
         // the upscaler DLLs ship next to the launcher (upscalers/fsr, upscalers/streamline), which need not be the run folder
@@ -416,6 +558,12 @@ pub fn start(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no stray console
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Its own process group so Stop can signal the runner and anything it starts in the group.
+            cmd.process_group(0);
+        }
         let started = SystemTime::now();
         let spawned = cmd.spawn();
         drop(lock); // an update or a rebuild now finds the process
@@ -423,17 +571,26 @@ pub fn start(
             Ok(c) => c,
             Err(e) => {
                 let what = if runner.is_empty() { String::new() } else { format!(" ({})", runner.join(" ")) };
-                set_status(
-                    &app2,
-                    Status { state: "exited".into(), crashed: true, message: format!("Could not start fefw.exe: {e}{what}"), ..Default::default() },
-                );
+                let s =
+                    Status { state: "exited".into(), crashed: true, message: format!("Could not start fefw.exe: {e}{what}"), ..Default::default() };
+                shared.finish_run(run_id, s.clone());
+                let _ = app2.emit("game-status", s);
                 return;
             }
         };
-        set_status(&app2, Status { state: "running".into(), message: format!("fefw.exe started (process {})", child.id()), ..Default::default() });
-        if minimize {
-            if let Some(w) = app2.get_webview_window("main") {
-                let _ = w.minimize();
+        let pid = child.id();
+        let (started_status, stop_now_dirs) = shared.record_spawn(run_id, pid);
+        if let Some(stop_dirs) = stop_now_dirs {
+            let shared_stop = Arc::clone(&shared);
+            std::thread::spawn(move || stop_process(&shared_stop, run_id, pid, &stop_dirs, STOP_GRACE));
+        } else {
+            if let Some(s) = started_status {
+                let _ = app2.emit("game-status", s);
+            }
+            if minimize {
+                if let Some(w) = app2.get_webview_window("main") {
+                    let _ = w.minimize();
+                }
             }
         }
         let volume = pad_volume.map(crate::pad_volume::Session::start);
@@ -441,12 +598,13 @@ pub fn start(
             Ok(s) => (s.code(), None),
             Err(e) => (None, Some(e.to_string())),
         };
+        let stopped = shared.mark_exited(run_id);
         if let Some(v) = volume {
             v.finish();
         }
         let files = report_files(&dir, started);
         let crash_file = files.iter().any(|f| f.fresh && f.name != "fefw.log");
-        let crashed = crash_file || (code != Some(0));
+        let crashed = crash_file || (!stopped && code != Some(0));
         // Code 11 is the CPU check's exit (code 4 on releases <= 0.5.1, where it collided with the crash handler so a fresh
         // fefw_fatal.txt disambiguated it, #82, #269). fefw_fatal.txt is also written for other problems found before the game
         // starts (the game's files cannot be read, #142): those show its explanation, after its first line.
@@ -463,17 +621,20 @@ pub fn start(
         // a run that ended badly because the system ran out of memory, which most such ends do not say themselves
         if other_fatal.is_none()
             && !cpu_fatal
+            && (!stopped || crash_file)
             && code != Some(0)
             && files.iter().any(|f| f.fresh && f.name == "fefw.log")
             && crate::memory::ran_out(&crate::memory::log_tail(&dir.join("fefw.log")))
         {
             other_fatal = Some(crate::memory::OUT_OF_MEMORY.to_string());
         }
-        let message = exit_message(wait_err.as_deref(), code, other_fatal.as_deref(), cpu_fatal, crate::cpu::build_variant().is_some());
+        let message = exit_message(wait_err.as_deref(), code, other_fatal.as_deref(), cpu_fatal, crate::cpu::build_variant().is_some(), stopped);
         // Snapshot the finished run's log, crash files, and any due anonymous check-in before Play becomes available again,
         // so an immediate restart cannot truncate or rotate them before the background upload runs.
-        let prepared_exit = crate::report::prepare_exit(&report_opts, &dir, code, &files, other_fatal.as_deref());
-        set_status(&app2, Status { state: "exited".into(), code, crashed, files, message });
+        let prepared_exit = crate::report::prepare_exit(&report_opts, &dir, code, stopped, &files, other_fatal.as_deref());
+        let final_status = Status { state: "exited".into(), stopping: false, stopped, code, crashed, files, message };
+        shared.finish_run(run_id, final_status.clone());
+        let _ = app2.emit("game-status", final_status);
         if !prepared_exit.is_empty() {
             std::thread::spawn(move || {
                 let _ = crate::report::send_exit(prepared_exit);
@@ -487,6 +648,326 @@ pub fn start(
         }
     });
     Ok(())
+}
+
+/// Stops the running game: asks it to close cleanly first (so it saves settings and flushes caches), then force-terminates
+/// its process tree if it does not exit within [`STOP_GRACE`]. Idempotent when the game is already stopping or has exited.
+pub fn stop(app: &AppHandle) -> Result<(), String> {
+    let shared = Arc::clone(&app.state::<PlayState>().0);
+    let (status, target) = shared.request_stop();
+    if let Some(s) = status {
+        let _ = app.emit("game-status", s);
+    }
+    if let Some(target) = target {
+        std::thread::spawn(move || stop_process(&shared, target.run_id, target.pid, &target.dirs, STOP_GRACE));
+    }
+    Ok(())
+}
+
+fn stop_process(shared: &Shared, run_id: u64, pid: u32, dirs: &[PathBuf], grace: Duration) {
+    if pid == 0 || shared.wait_for_exit(run_id, Duration::ZERO) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = dirs;
+        stop_windows(shared, run_id, pid, grace);
+    }
+    #[cfg(unix)]
+    {
+        stop_unix(shared, run_id, pid, dirs, grace);
+    }
+}
+
+#[cfg(windows)]
+fn request_close_windows(pid: u32) -> bool {
+    const WM_CLOSE: u32 = 0x0010;
+    type Hwnd = *mut std::ffi::c_void;
+    type Lparam = isize;
+    type Wparam = usize;
+    type EnumProc = unsafe extern "system" fn(Hwnd, Lparam) -> i32;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(lp_enum_func: EnumProc, l_param: Lparam) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> i32;
+    }
+
+    struct State {
+        pid: u32,
+        visible: Vec<Hwnd>,
+    }
+
+    unsafe extern "system" fn collect(hwnd: Hwnd, l_param: Lparam) -> i32 {
+        // SAFETY: l_param points to State on the EnumWindows caller's stack for the duration of EnumWindows.
+        let st = &mut *(l_param as *mut State);
+        let mut owner_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut owner_pid);
+        if owner_pid == st.pid && IsWindowVisible(hwnd) != 0 {
+            st.visible.push(hwnd);
+        }
+        1
+    }
+
+    let mut state = State { pid, visible: Vec::new() };
+    // SAFETY: collect and &mut state remain valid while EnumWindows runs synchronously.
+    unsafe {
+        EnumWindows(collect, std::ptr::from_mut(&mut state) as Lparam);
+    }
+    let mut sent = false;
+    for hwnd in state.visible {
+        // SAFETY: hwnd came from EnumWindows; PostMessageW is asynchronous and fails cleanly if the window closed.
+        if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+            sent = true;
+        }
+    }
+    sent
+}
+
+#[cfg(windows)]
+fn terminate_process_windows(pid: u32) {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    type Handle = *mut std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+
+    // SAFETY: OpenProcess returns null on failure; non-null handles are valid until CloseHandle.
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn stop_windows(shared: &Shared, run_id: u64, pid: u32, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    let mut sent = request_close_windows(pid);
+    if !sent {
+        // The game may still be starting up and about to create its window: poll briefly before force-killing.
+        let window_deadline = Instant::now() + Duration::from_millis(1500).min(grace);
+        while !sent {
+            let Some(rem) = window_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            if shared.wait_for_exit(run_id, rem.min(Duration::from_millis(300))) {
+                return;
+            }
+            sent = request_close_windows(pid);
+        }
+    }
+    if sent {
+        if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if shared.wait_for_exit(run_id, rem) {
+                return;
+            }
+        }
+    }
+    if shared.wait_for_exit(run_id, Duration::ZERO) {
+        return;
+    }
+    crate::setup::kill_tree(pid);
+    terminate_process_windows(pid);
+}
+
+#[cfg(target_os = "linux")]
+fn parse_ppid(status_text: &str) -> Option<u32> {
+    status_text.lines().find_map(|l| l.strip_prefix("PPid:"))?.trim().parse().ok()
+}
+
+/// Descendants of `root` from `(pid, ppid)` pairs, deepest first (leaves before parents), excluding `root` and `self_pid`.
+#[cfg(target_os = "linux")]
+fn descendants_postorder(root: u32, pairs: &[(u32, u32)], self_pid: u32) -> Vec<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for &(pid, ppid) in pairs {
+        if pid != 0 && pid != ppid {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    fn walk(
+        cur: u32,
+        root: u32,
+        self_pid: u32,
+        children: &std::collections::HashMap<u32, Vec<u32>>,
+        seen: &mut std::collections::HashSet<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        if let Some(kids) = children.get(&cur) {
+            for &kid in kids {
+                if seen.insert(kid) {
+                    walk(kid, root, self_pid, children, seen, out);
+                    if kid != root && kid != self_pid {
+                        out.push(kid);
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(root);
+    let mut out = Vec::new();
+    walk(root, root, self_pid, &children, &mut seen, &mut out);
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn descendants(root: u32) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if !std::fs::metadata(e.path()).is_ok_and(|m| m.uid() == me) {
+            continue;
+        }
+        if let Ok(status) = std::fs::read_to_string(e.path().join("status")) {
+            if let Some(ppid) = parse_ppid(&status) {
+                pairs.push((pid, ppid));
+            }
+        }
+    }
+    descendants_postorder(root, &pairs, std::process::id())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn descendants(_root: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn game_pids(dirs: &[PathBuf], exe_only: bool) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let self_pid = std::process::id();
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == self_pid || !std::fs::metadata(e.path()).is_ok_and(|m| m.uid() == me) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(e.path().join("cmdline")) else {
+            continue;
+        };
+        let cwd = std::fs::read_link(e.path().join("cwd")).ok();
+        let matched = if exe_only {
+            crate::headless::is_game_exe(&cmdline, cwd.as_deref(), dirs)
+        } else {
+            crate::headless::names_game(&cmdline, cwd.as_deref(), dirs)
+        };
+        if matched {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn game_pids(_dirs: &[PathBuf], _exe_only: bool) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn send_signal(sig: &str, pids: &[u32], pgid: Option<u32>) {
+    use std::process::Stdio;
+    let self_pid = std::process::id();
+    let mut unique: Vec<String> = Vec::new();
+    for &p in pids {
+        if p != 0 && p != self_pid {
+            let s = p.to_string();
+            if !unique.contains(&s) {
+                unique.push(s);
+            }
+        }
+    }
+    if !unique.is_empty() {
+        let mut cmd = Command::new("kill");
+        crate::setup::host_env(&mut cmd);
+        cmd.arg(sig).arg("--").args(&unique).stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = cmd.status();
+    }
+    if let Some(g) = pgid.filter(|&g| g != 0 && g != self_pid) {
+        let mut cmd = Command::new("kill");
+        crate::setup::host_env(&mut cmd);
+        cmd.args([sig, "--", &format!("-{g}")]).stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = cmd.status();
+    }
+}
+
+#[cfg(unix)]
+fn stop_unix(shared: &Shared, run_id: u64, root_pid: u32, dirs: &[PathBuf], grace: Duration) {
+    // Under Proton/Wine, signal direct fefw.exe processes first so the wrapper (_v2-entry-point / proton / umu-run)
+    // sees the game exit and cleans up its container without orphaning fefw.exe.
+    let exe_pids = game_pids(dirs, true);
+    if !exe_pids.is_empty() {
+        send_signal("-TERM", &exe_pids, None);
+        let first_wait = grace / 2;
+        if shared.wait_for_exit(run_id, first_wait) {
+            return;
+        }
+        let still_exe = game_pids(dirs, true);
+        let rest_wait = grace.saturating_sub(first_wait);
+        if still_exe.is_empty() {
+            // fefw.exe exited, only a lingering runner/wrapper remains.
+            let mut targets = descendants(root_pid);
+            targets.extend(game_pids(dirs, false));
+            targets.push(root_pid);
+            send_signal("-TERM", &targets, Some(root_pid));
+            if shared.wait_for_exit(run_id, rest_wait) {
+                return;
+            }
+        } else {
+            // fefw.exe ignored SIGTERM: force-kill it before touching the wrapper so it cannot be orphaned.
+            send_signal("-KILL", &still_exe, None);
+            if shared.wait_for_exit(run_id, Duration::from_secs(1).min(rest_wait)) {
+                return;
+            }
+        }
+    } else {
+        let mut targets = descendants(root_pid);
+        targets.extend(game_pids(dirs, false));
+        targets.push(root_pid);
+        send_signal("-TERM", &targets, Some(root_pid));
+        if shared.wait_for_exit(run_id, grace) {
+            return;
+        }
+    }
+    if shared.wait_for_exit(run_id, Duration::ZERO) {
+        return;
+    }
+    let mut targets = game_pids(dirs, true);
+    targets.extend(descendants(root_pid));
+    targets.extend(game_pids(dirs, false));
+    targets.push(root_pid);
+    send_signal("-KILL", &targets, Some(root_pid));
 }
 
 /// STEAM_COMPAT_MOUNTS for the folders the game reads (`dirs`, Linux paths) that Steam's container cannot see by itself, or None.
@@ -552,11 +1033,19 @@ fn is_cpu_fatal(code: Option<i32>, fatal_text: Option<&str>) -> bool {
         || (code == Some(4) && fatal_text.is_some_and(|t| t.is_empty() || t.starts_with("fefw cannot start on this processor")))
 }
 
-fn exit_message(wait_err: Option<&str>, code: Option<i32>, other_fatal: Option<&str>, cpu_fatal: bool, has_build_variant: bool) -> String {
+fn exit_message(
+    wait_err: Option<&str>,
+    code: Option<i32>,
+    other_fatal: Option<&str>,
+    cpu_fatal: bool,
+    has_build_variant: bool,
+    stopped: bool,
+) -> String {
     match (wait_err, code) {
         (Some(e), _) => format!("Lost track of fefw.exe: {e}"),
+        (None, _) if other_fatal.is_some() => other_fatal.unwrap_or_default().to_string(),
+        (None, _) if stopped => "fefw.exe was stopped from the launcher.".to_string(),
         (None, Some(0)) => "fefw.exe exited normally.".to_string(),
-        (None, Some(_)) if other_fatal.is_some() => other_fatal.unwrap_or_default().to_string(),
         (None, Some(EXIT_ABI_MISMATCH)) => "fefw.exe and fefw_rt.dll are from different releases. Run Set up again.".to_string(),
         (None, Some(4 | EXIT_CPU_TOO_OLD)) if cpu_fatal => {
             if has_build_variant {
@@ -604,15 +1093,20 @@ mod tests {
         let cpu_txt = Some("fefw cannot start on this processor.\n\nMissing AVX.");
         // Code 4 without fefw_fatal.txt is a regular crash, never a CPU error (#269).
         assert!(!is_cpu_fatal(Some(4), None));
-        assert_eq!(exit_message(None, Some(4), None, false, true), "fefw.exe exited with code 4 (0x00000004).");
+        assert_eq!(exit_message(None, Some(4), None, false, true, false), "fefw.exe exited with code 4 (0x00000004).");
         // Legacy builds (<= 0.5.1) still report CPU errors with code 4 + fefw_fatal.txt.
         assert!(is_cpu_fatal(Some(4), cpu_txt));
-        assert!(exit_message(None, Some(4), None, true, true).contains("features this one lacks"));
+        assert!(exit_message(None, Some(4), None, true, true, false).contains("features this one lacks"));
         // New builds use dedicated code 11 for CPU errors (even if fefw_fatal.txt could not be written).
         assert!(is_cpu_fatal(Some(EXIT_CPU_TOO_OLD), None));
-        assert!(exit_message(None, Some(EXIT_CPU_TOO_OLD), None, true, false).contains("CMPXCHG16B"));
+        assert!(exit_message(None, Some(EXIT_CPU_TOO_OLD), None, true, false, false).contains("CMPXCHG16B"));
         // Dedicated code 10 for release mismatch.
-        assert!(exit_message(None, Some(EXIT_ABI_MISMATCH), None, false, true).contains("different releases"));
+        assert!(exit_message(None, Some(EXIT_ABI_MISMATCH), None, false, true, false).contains("different releases"));
+        // Stopped from the launcher reports cleanly regardless of signal / non-zero code, unless a fatal cause exists.
+        assert_eq!(exit_message(None, None, None, false, true, true), "fefw.exe was stopped from the launcher.");
+        assert_eq!(exit_message(None, Some(1), None, false, true, true), "fefw.exe was stopped from the launcher.");
+        assert_eq!(exit_message(None, Some(0), None, false, true, true), "fefw.exe was stopped from the launcher.");
+        assert_eq!(exit_message(None, None, Some("The game stopped: incomplete."), false, true, true), "The game stopped: incomplete.");
     }
 
     #[test]
@@ -750,5 +1244,103 @@ mod tests {
         assert!(err.contains("fefw_rt.dll"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_state_tracks_running_stopping_and_prespawn_stop() {
+        let state = PlayState::default();
+        assert!(!state.is_running());
+        assert_eq!(state.status().state, "idle");
+        // Stopping while idle is a safe no-op.
+        assert!(state.0.request_stop().0.is_none());
+
+        // Start a run and request Stop BEFORE spawn completes (pid not recorded yet).
+        let (run_id, starting) = state.0.begin_run(vec![PathBuf::from("/game")]).unwrap();
+        assert!(state.is_running());
+        assert_eq!(starting.state, "running");
+        assert!(!starting.stopping);
+        assert!(state.0.begin_run(vec![]).is_err(), "cannot start twice");
+
+        let (stopping_status, target) = state.0.request_stop();
+        assert!(stopping_status.expect("transitions to stopping").stopping);
+        assert!(target.is_none(), "no pid yet until spawn completes");
+        // Second stop request is idempotent.
+        assert!(state.0.request_stop().0.is_none());
+
+        // Spawn completes after Stop was already clicked: returns stop dirs immediately without clobbering stopping status.
+        let (started_status, stop_now_dirs) = state.0.record_spawn(run_id, 4242);
+        assert!(started_status.is_none());
+        assert_eq!(stop_now_dirs.as_deref(), Some(&[PathBuf::from("/game")][..]));
+        assert!(state.status().stopping);
+
+        // Exiting wakes waiters and reports stopped = true, while keeping state = "running" until finish_run.
+        assert!(!state.0.wait_for_exit(run_id, Duration::ZERO));
+        assert!(state.0.mark_exited(run_id));
+        assert!(state.0.wait_for_exit(run_id, Duration::ZERO));
+        assert!(state.is_running());
+        // Stop after exit is a no-op.
+        assert!(state.0.request_stop().0.is_none());
+
+        state.0.finish_run(run_id, Status { state: "exited".into(), stopped: true, ..Default::default() });
+        assert!(!state.is_running());
+        assert!(state.status().stopped);
+        assert!(!state.status().stopping);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_tree_parsing_orders_descendants_leaves_first() {
+        assert_eq!(parse_ppid("Name:\tfoo\nPPid:\t1234\nUid:\t1000\n"), Some(1234));
+        assert_eq!(parse_ppid("Name:\tfoo\n"), None);
+
+        let pairs = [(10, 1), (20, 10), (30, 20), (40, 20), (21, 10), (99, 1)];
+        let desc = descendants_postorder(10, &pairs, 999);
+        // Leaves 30 and 40 must appear before their parent 20; unrelated 99 and root 10 are excluded.
+        let pos = |p: u32| desc.iter().position(|&x| x == p).expect("present");
+        assert!(pos(30) < pos(20));
+        assert!(pos(40) < pos(20));
+        assert!(desc.contains(&21));
+        assert!(!desc.contains(&10));
+        assert!(!desc.contains(&99));
+        // Self PID is never included.
+        assert!(!descendants_postorder(10, &pairs, 30).contains(&30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_process_terminates_normal_and_sigterm_ignoring_children() {
+        use std::os::unix::process::CommandExt;
+
+        let run_case = |script: &str, grace: Duration| {
+            let shared = Arc::new(Shared::default());
+            let (run_id, _) = shared.begin_run(vec![]).unwrap();
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]).process_group(0);
+            let mut child = cmd.spawn().unwrap();
+            let pid = child.id();
+            shared.record_spawn(run_id, pid);
+
+            let wait_shared = Arc::clone(&shared);
+            let waiter = std::thread::spawn(move || {
+                let status = child.wait().unwrap();
+                wait_shared.mark_exited(run_id);
+                status
+            });
+
+            // Let the shell install any trap / spawn its child before stopping.
+            std::thread::sleep(Duration::from_millis(80));
+            let (_, target) = shared.request_stop();
+            let target = target.unwrap();
+            stop_process(&shared, target.run_id, target.pid, &target.dirs, grace);
+
+            let status = waiter.join().unwrap();
+            assert!(!status.success(), "stopped process should not succeed normally");
+            assert!(shared.wait_for_exit(run_id, Duration::ZERO));
+        };
+
+        // 1. Cooperative process (and its child) exits promptly on SIGTERM.
+        run_case("sleep 30 & wait", Duration::from_secs(3));
+        // 2. Stubborn process that ignores SIGTERM is force-killed after the grace period.
+        run_case("trap '' TERM; sleep 30", Duration::from_millis(200));
     }
 }
