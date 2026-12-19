@@ -363,13 +363,9 @@ fn mods_missing_from(p: &Paths, list: &Path) -> Vec<String> {
 /// The repo's base site list for the dump's build of main: main_196608.sites for update 196608, else main.sites.
 fn own_sites_path(p: &Paths) -> PathBuf {
     let dir = p.repo.join("recomp").join("games").join("fefw");
-    if let Some((bid, _, _)) = main_header(p) {
-        if same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536") {
-            let alt = dir.join("main_196608.sites");
-            if alt.is_file() {
-                return alt;
-            }
-        }
+    let alt = dir.join("main_196608.sites");
+    if main_header(p).is_some_and(|(bid, _, _)| same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536")) && alt.is_file() {
+        return alt;
     }
     dir.join("main.sites")
 }

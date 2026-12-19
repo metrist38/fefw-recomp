@@ -238,10 +238,12 @@ fn builds_of(repo: &Path) -> Vec<(String, String)> {
         let v: serde_json::Value =
             fs::read_to_string(t.join("build").join("dump_hashes.json")).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
         if let Some(arr) = v["builds"].as_array() {
-            let out: Vec<(String, String)> = arr
-                .iter()
-                .filter_map(|b| Some((b["main_build_id"].as_str()?.to_uppercase(), b["version"].as_str()?.to_string())))
-                .collect();
+            let mut out = Vec::new();
+            for b in arr {
+                if let (Some(id), Some(ver)) = (b["main_build_id"].as_str(), b["version"].as_str()) {
+                    out.push((id.to_uppercase(), ver.to_string()));
+                }
+            }
             if !out.is_empty() {
                 return out;
             }
