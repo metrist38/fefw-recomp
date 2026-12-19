@@ -781,10 +781,16 @@ fn python_ok(p: &Paths) -> bool {
 fn exefs_ok(p: &Paths) -> bool {
     let dir = p.plain_exefs();
     let stamp = fs::read_to_string(dir.join("source.txt")).unwrap_or_default();
+    let build_matches = match (read_nso_build_id(&p.exefs.join("main")), read_nso_build_id(&dir.join("main"))) {
+        (Some(sel), Some(prep)) => same_build(&sel, &prep),
+        (Some(_), None) => false,
+        _ => true,
+    };
     MODULES.iter().all(|m| dir.join(m).is_file())
         && nso_flags(&dir.join("main")).is_some_and(|f| f & 0x87 == 0)
         // prepare_exefs.py records the dump's exefs as it was given (Set up runs it in the checkout)
         && stamp.lines().next().is_some_and(|l| crate::dump::same_place(l, &p.exefs, &p.repo))
+        && build_matches
 }
 
 /// The processor target (cpu.rs: "fma" or "compat") the libraries in `libs` were compiled for, kept beside them by the lift step. A
@@ -1858,6 +1864,20 @@ mod tests {
             fs::write(dir.join("source.txt"), format!("{stamp}\nDB00\n")).unwrap();
             assert_eq!(exefs_ok(&p), ok, "{stamp}");
         }
+        // Replacing the dump at the same path with another game update must invalidate exefs_ok.
+        fs::create_dir_all(&p.exefs).unwrap();
+        let make_nso = |bid_byte: u8| {
+            let mut buf = vec![0u8; 0x60];
+            buf[..4].copy_from_slice(b"NSO0");
+            buf[0x40..0x60].fill(bid_byte);
+            buf
+        };
+        fs::write(dir.join("source.txt"), format!("{}\nDB00\n", crate::dump::fwd(&p.exefs))).unwrap();
+        fs::write(dir.join("main"), make_nso(0xDB)).unwrap();
+        fs::write(p.exefs.join("main"), make_nso(0xDB)).unwrap();
+        assert!(exefs_ok(&p), "same build ID at same path stays ok");
+        fs::write(p.exefs.join("main"), make_nso(0xBD)).unwrap();
+        assert!(!exefs_ok(&p), "different build ID at same path must refresh plain_exefs");
         let _ = fs::remove_dir_all(&root);
     }
 
