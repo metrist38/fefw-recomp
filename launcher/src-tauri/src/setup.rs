@@ -360,11 +360,16 @@ fn mods_missing_from(p: &Paths, list: &Path) -> Vec<String> {
     names
 }
 
+/// Build ID of the selected dump's `exefs/main`, falling back to the prepared `plain_exefs/main`.
+fn selected_main_build_id(p: &Paths) -> Option<String> {
+    read_nso_build_id(&p.exefs.join("main")).or_else(|| read_nso_build_id(&p.plain_exefs().join("main")))
+}
+
 /// The repo's base site list for the dump's build of main: main_196608.sites for update 196608, else main.sites.
 fn own_sites_path(p: &Paths) -> PathBuf {
     let dir = p.repo.join("recomp").join("games").join("fefw");
     let alt = dir.join("main_196608.sites");
-    if main_header(p).is_some_and(|(bid, _, _)| same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536")) && alt.is_file() {
+    if selected_main_build_id(p).is_some_and(|bid| same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536")) && alt.is_file() {
         return alt;
     }
     dir.join("main.sites")
@@ -678,7 +683,7 @@ pub(crate) fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
     let done = p.in_game(&["build", "done.json"]);
     let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
-    let sel_bid = main_header(p).map(|(b, _, _)| b);
+    let sel_bid = selected_main_build_id(p);
     let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_fingerprint(&p.mods()), sel_bid);
     if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
@@ -1429,7 +1434,7 @@ const EXPECTED_ROMFS_FILES: u64 = 252_686;
 const EXPECTED_ROMFS_FILES_196608: u64 = 253_086;
 
 fn expected_romfs_files(p: &Paths) -> u64 {
-    if main_header(p).is_some_and(|(bid, _, _)| same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536")) {
+    if selected_main_build_id(p).is_some_and(|bid| same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536")) {
         return EXPECTED_ROMFS_FILES_196608;
     }
     EXPECTED_ROMFS_FILES
