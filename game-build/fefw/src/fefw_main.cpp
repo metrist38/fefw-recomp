@@ -40,6 +40,7 @@
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
 #include "nxrt/runtime.h"
+#include "nxrt/services.h"
 
 #include "fefw/fefw_addrs.h"
 #include "fefw/fefw_game.h"   // the Fortune's Weave game module (runtime/games/fefw)
@@ -391,7 +392,10 @@ int fefw_run(int argc, char** argv) {
     const std::string romfs = fs_path("romfs", romfs_arg, FEFW_ROMFS_DEFAULT);
     const std::string main_path = !main_nso.empty() ? main_nso : exefs + "\\main";
     const std::string main_bid = nso_build_id(main_path);
-    if (!main_bid.empty()) nxrt::games::fefw::select_build_by_id(main_bid.c_str());
+    if (!main_bid.empty()) {
+        nxrt::games::fefw::select_build_by_id(main_bid.c_str());
+        nxrt::services::profile_reload();
+    }
     nxrt::config_set("process", "program_id", "0x04007EF01F8AE000");     // GetInfo(ProgramId); an ini value or the environment still wins
     // the complete RomFS of the active update (base and update merged): 252,686 (131072) or 253,086 (196608) files. Dumps well short of
     // it crash at boot (#64); services/fs.cpp names the cause in the crash report. 0 turns the check off.
