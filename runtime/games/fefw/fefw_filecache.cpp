@@ -11,6 +11,7 @@
 //                                     at 0x651fcc), it is lowered to this many MiB when that is smaller. The cache reads the table entry each time
 //                                     it checks its room (the nine readers in 0x632000..0x658000), so the new budget holds from then on; the
 //                                     other heaps keep their sizes)
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 
 #include <algorithm>
@@ -30,9 +31,7 @@ namespace nxrt::games::fefw {
 namespace {
 
 constexpr const char* kTag = "fefw.filecache";
-constexpr uint64_t kFileBudget = 0x21a67a8;          // u64: the File entry's size in the heap table, written by the set-up
 constexpr uint64_t kTableDefault = 4000ull << 20;    // the File entry in the file, before the set-up
-constexpr uint64_t kFileUsed = 0x2206790;            // u64: bytes the file cache holds (GetSizeOf of each block)
 constexpr uint64_t kBudgetStore = 0x651fcc;          // `str x8, [x21, #0x28]` (x21 = table + 8): the computed File budget is stored
 constexpr uint32_t kBudgetStoreWord = 0xf90016a8u;   // checked: the table and the code are this build's
 constexpr uint64_t kUsedAdd = 0x657378;              // `ldaddal x0, x9, [x8]` on kFileUsed in the allocation wrapper
@@ -85,8 +84,10 @@ void cache_thread(int period_s) {
     // The entry holds 0 (before data copy) or the table's default (4000 MiB) until the set-up replaces it with the computed budget;
     // after a minute with no change the default is taken as the budget.
     const uint64_t initial = kTableDefault;
+    const uint64_t file_budget_off = addrs().file_budget;
+    const uint64_t file_used_off = addrs().file_used;
     uint64_t budget = 0;
-    for (int i = 0; i < 20 * 60 && ((budget = rd64(s.base + kFileBudget)) == 0 || budget == initial); ++i)
+    for (int i = 0; i < 20 * 60 && ((budget = rd64(s.base + file_budget_off)) == 0 || budget == initial); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (!budget) {
         NXLOG_W(kTag, "the file cache budget reads 0: nothing applied or logged");
@@ -105,7 +106,7 @@ void cache_thread(int period_s) {
         why = (vram && vram / 10 * 4 < (ram ? ram / 4 : ~0ull)) ? "40% of the video memory, [memory] scale_limits" : "a quarter of the RAM, [memory] scale_limits";
     }
     if (cap && cap < budget) {
-        std::memcpy(reinterpret_cast<void*>(s.base + kFileBudget), &cap, 8);
+        std::memcpy(reinterpret_cast<void*>(s.base + file_budget_off), &cap, 8);
         NXLOG_I(kTag, "file cache budget: %llu MiB instead of the game's %llu MiB (%s)", (unsigned long long)(cap >> 20),
                 (unsigned long long)(budget >> 20), why);
     } else {
@@ -114,8 +115,8 @@ void cache_thread(int period_s) {
     uint64_t last = 0;
     while (period_s > 0 && s.run.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(std::chrono::seconds(period_s));
-        const uint64_t used = rd64(s.base + kFileUsed);
-        budget = rd64(s.base + kFileBudget);
+        const uint64_t used = rd64(s.base + file_used_off);
+        budget = rd64(s.base + file_budget_off);
         const uint64_t free_b = budget > used ? budget - used : 0;
         NXLOG_I(kTag, "file cache: %.0f MiB in use of a %.0f MiB budget (%+.0f MiB in %d s, %.0f MiB free; the game evicts at under 128 MiB free, "
                 "down to 512)", used / mib, budget / mib, (static_cast<double>(used) - static_cast<double>(last)) / mib, period_s, free_b / mib);
@@ -127,11 +128,11 @@ void cache_thread(int period_s) {
 
 uint64_t filecache_used_bytes() {
     const State& s = st();
-    return s.ok.load() ? rd64(s.base + kFileUsed) : 0;
+    return s.ok.load() ? rd64(s.base + addrs().file_used) : 0;
 }
 uint64_t filecache_budget_bytes() {
     const State& s = st();
-    return s.ok.load() ? rd64(s.base + kFileBudget) : 0;
+    return s.ok.load() ? rd64(s.base + addrs().file_budget) : 0;
 }
 
 void filecache_install(uint64_t base) {

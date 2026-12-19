@@ -11,6 +11,7 @@
 //   - the draw budget: townspeople are shown nearest first while max(cost / 600000, count / 80) stays under 1.0; once it is reached,
 //     every further townsperson that frame is hidden.
 // A limit whose factor is 1 gets no hook: at k = 1 nothing is installed and the game runs as it is.
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 
 #include <atomic>
@@ -42,7 +43,6 @@ double g_npc_model = 1.0, g_npc_radius = 1.0, g_npc_budget = 1.0;   // what each
 // ---- display distance -----------------------------------------------------------------------------------------------------------------
 // The update reads the game parameter "hub character display distance" (an int in metres) into s8, then stores R^2, R^2, (R + 40)^2 and
 // (R + 100)^2 as the distances at which it shows and hides the townspeople. k multiplies R (the 40 / 100 m margins stay as they are).
-constexpr uint64_t kHubRadius = 0x1041c54;     // inline before `fmul s0, s8, s8`: s8 = R
 std::atomic<uint32_t> g_last_r{0xffffffff};
 
 void hook_hub_radius(::Ctx* c, uint64_t, void*) {
@@ -56,15 +56,11 @@ void hook_hub_radius(::Ctx* c, uint64_t, void*) {
 // ---- draw budget ----------------------------------------------------------------------------------------------------------------------
 // Each of the update's three passes sets s9 = 1.0 (the limit of max(cost / 600000, count / 80), the same table as the field's
 // VisibleController); once it is reached the update sets crowd + 20 and hides every further townsperson that frame. k raises s9 to k.
-constexpr uint64_t kCrowdBudget[] = {0x1042680, 0x1042898, 0x1042c20};   // inline after each `fmov s9, #1.0`
-
 void hook_crowd_budget(::Ctx* c, uint64_t, void*) { c->v[9].f[0] = static_cast<float>(g_npc_budget); }
 
 // ---- model limit ----------------------------------------------------------------------------------------------------------------------
 // "hub character model hash limit" is stored at crowd + 16 (an int, 70 in the game; crowd + 24 counts the loaded models). k multiplies
 // it (rounded up).
-constexpr uint64_t kModelLimit = 0x1041b18;    // inline before `str w8, [x19, #16]`: w8 = the limit
-
 void hook_model_limit(::Ctx* c, uint64_t, void*) {
     const int64_t game = static_cast<int32_t>(c->x[8]);
     const int64_t ours = game > 0 ? static_cast<int64_t>(std::ceil(static_cast<double>(game) * g_npc_model)) : game;
@@ -94,10 +90,11 @@ void crowd_install(uint64_t base) {
     g_npc_model = m > 0 ? m : g_npc;
     g_npc_radius = r > 0 ? r : g_npc;
     g_npc_budget = b > 0 ? b : g_npc;
-    if (g_npc_radius > 1.0) add_inline(base + kHubRadius, &hook_hub_radius);
-    if (g_npc_model > 1.0) add_inline(base + kModelLimit, &hook_model_limit);
+    const Addrs& a = addrs();
+    if (g_npc_radius > 1.0) add_inline(base + a.hub_radius, &hook_hub_radius);
+    if (g_npc_model > 1.0) add_inline(base + a.model_limit, &hook_model_limit);
     if (g_npc_budget > 1.0)
-        for (uint64_t off : kCrowdBudget) add_inline(base + off, &hook_crowd_budget);
+        for (uint64_t off : a.crowd_budget) add_inline(base + off, &hook_crowd_budget);
     if (!g_hooks.empty())
         NXLOG_I(kTag, "hub NPCs x%.2f ([fefw] npc_distance; 1 = the game's own): model limit x%.2f%s, display distance x%.2f%s, budget x%.2f%s",
                 g_npc, g_npc_model, m > 0 ? " ([fefw] npc_model_limit)" : "", g_npc_radius, r > 0 ? " ([fefw] npc_radius)" : "",

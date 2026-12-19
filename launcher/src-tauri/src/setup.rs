@@ -360,6 +360,20 @@ fn mods_missing_from(p: &Paths, list: &Path) -> Vec<String> {
     names
 }
 
+/// The repo's base site list for the dump's build of main: main_196608.sites for update 196608, else main.sites.
+fn own_sites_path(p: &Paths) -> PathBuf {
+    let dir = p.repo.join("recomp").join("games").join("fefw");
+    if let Some((bid, _, _)) = main_header(p) {
+        if same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536") {
+            let alt = dir.join("main_196608.sites");
+            if alt.is_file() {
+                return alt;
+            }
+        }
+    }
+    dir.join("main.sites")
+}
+
 /// The site list the lift uses and the last lift used: work/build/fefw/main_with_mods.sites when Set up wrote one, else
 /// main.sites itself. The configure-time copy beside the libraries (work/build/fefw/main.sites) is not used: CMake writes it
 /// before compiling, so a lift that was paused or failed already looks complete there while the libraries are still the old ones.
@@ -368,7 +382,7 @@ fn lift_sites_path(p: &Paths) -> PathBuf {
     if combined.is_file() {
         combined
     } else {
-        p.repo.join("recomp").join("games").join("fefw").join("main.sites")
+        own_sites_path(p)
     }
 }
 
@@ -385,7 +399,7 @@ fn site_lines(path: &Path) -> Option<std::collections::HashSet<String>> {
 /// is still in the code. Comments do not count. CMake writes the copy before compiling; a Set up lift that was paused or failed
 /// is caught by cpu_variant.txt instead (lift_variant_ok). False when either list is missing (nothing to compare).
 fn lifted_sites_stale(p: &Paths) -> bool {
-    let own = p.repo.join("recomp").join("games").join("fefw").join("main.sites");
+    let own = own_sites_path(p);
     let (Some(want), Some(lifted)) = (site_lines(&own), site_lines(&p.libs().join("main.sites"))) else { return false };
     let hook = |l: &str| l.split(' ').next().is_some_and(|kind| MOD_SITE_KINDS.contains(&kind));
     !want.is_subset(&lifted) || lifted.difference(&want).any(|l| !hook(l))
@@ -423,7 +437,7 @@ fn lift_done(p: &Paths) -> bool {
 /// Checkout: the site list the lift uses, main.sites plus the mods' sites (written only when it changes, since the lift depends on
 /// the file). Without mod sites it is main.sites itself. A problem in a .sites file stops Set up with its message.
 fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
-    let own_path = p.repo.join("recomp").join("games").join("fefw").join("main.sites");
+    let own_path = own_sites_path(p);
     let extra = mod_sites(p)?;
     if extra.is_empty() {
         let _ = fs::remove_file(p.libs().join("main_with_mods.sites")); // a list from mods that are gone must not stand for this lift

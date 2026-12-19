@@ -57,6 +57,33 @@ FORMAT = 2          # bump when the build layout or the stamp changes: older bui
 LIFTER = ['nxrecomp', 'include/nxrecomp', 'games/fefw/CMakeLists.txt', 'games/fefw/config.py', 'games/fefw/hot.txt',
           'games/fefw/inline.txt']
 SITES = 'games/fefw/main.sites'
+
+
+def load_builds():
+    """All supported builds from dump_hashes.json, each merged with the shared module hashes."""
+    raw = json.load(open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8'))
+    if not raw.get('builds'):
+        return [dict(raw, sites=raw.get('sites', SITES))]
+    out = []
+    for b in raw['builds']:
+        merged = dict(raw)
+        merged.pop('builds', None)
+        merged.update(b)
+        merged['sha256'] = dict(raw.get('sha256', {}), **b.get('sha256', {}))
+        merged.setdefault('sites', SITES)
+        out.append(merged)
+    return out
+
+
+def build_for_id(bid):
+    """The dump_hashes.json build entry matching main_build_id (case-insensitive), or None."""
+    if not bid:
+        return None
+    b = bid.lower()[:40]
+    for entry in load_builds():
+        if entry['main_build_id'].lower()[:40] == b:
+            return entry
+    return None
 # what the link takes from sdk/ besides the lifted objects and fefw_rt.lib (stamped on its own, as 'runtime')
 SDK_FILES = ['fefw_stub.cpp', 'fefw_rt_api.h', 'fefw_fma.c', 'fefw.rc', 'fefw.manifest', 'fefw.ico', 'fefw_hle.cpp', 'zstd']
 # fefw_hle.cpp: native routines the lifted code calls (GameConfig.inline_replace); zstd/: zstd 1.5.7's decoder sources (lib/zstd.h,
@@ -169,12 +196,12 @@ def tree_hash(root, rels):
 SHADER_TRANSLATOR_VERSION = 4
 
 
-def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
+def tool_stamp(variant, patch_stamp=None, sites_stamp=None, sites_rel=SITES):
     """The part of the build stamp this package decides: a release that changes any of it rebuilds fefw.exe. The processor
     variant is in it as well, so a fefw.exe built for the other one is rebuilt. The exefs patches of
     the installed mods (exefs_patch_stamp) and their hook sites (mod_sites_stamp) are in it only when there are any, so a build without
     them keeps its old stamp."""
-    stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [SITES]), 'sdk': tree_hash(SDK, SDK_FILES),
+    stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [sites_rel]), 'sdk': tree_hash(SDK, SDK_FILES),
              'runtime': sha256(os.path.join(SDK, 'fefw_rt.lib')), 'cxxflags': cxxflags(variant), 'cpu': variant,
              'modules': [list(m) for m in MODULES]}
     if patch_stamp:
@@ -240,13 +267,16 @@ def check(game, variant):
     if done.get('format') != FORMAT or not isinstance(done.get('tools'), dict):
         return False, 'fefw.exe was built by an older release'
     try:
-        bid = json.load(open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8'))['main_build_id']
+        builds = load_builds()
+        matched = build_for_id(done.get('main_build_id')) or builds[0]
+        bid = matched['main_build_id']
+        sites_rel = matched.get('sites', SITES)
         patch_stamp = exefs_patch_stamp(collect_exefs_patches(game, bid))
         mod_sites = collect_mod_sites(game, bid)
         sites_stamp = mod_sites_stamp(mod_sites)
     except Fail as e:
         return False, str(e)
-    want = tool_stamp(variant, patch_stamp, sites_stamp)
+    want = tool_stamp(variant, patch_stamp, sites_stamp, sites_rel)
     changed = [k for k in sorted(set(want) | set(done['tools'])) if done['tools'].get(k) != want.get(k)]
     if changed == ['mod_sites'] and mod_sites_lifted(game, bid, mod_sites):
         changed = []                     # a mod with sites was removed or switched off: fefw.exe still has every site the rest need
@@ -283,8 +313,9 @@ def write_json(path, value):
 
 
 def verify(exefs):
-    want = json.load(open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8'))
-    missing = [n for n in want['sha256'] if not os.path.isfile(os.path.join(exefs, n))]
+    builds = load_builds()
+    required = list(builds[0]['sha256'])
+    missing = [n for n in required if not os.path.isfile(os.path.join(exefs, n))]
     if missing:
         raise Fail('The game files folder %s is missing %s. Pick the exefs of a complete dump.' % (exefs, ', '.join(missing)))
     with open(os.path.join(exefs, 'main'), 'rb') as f:
@@ -292,9 +323,10 @@ def verify(exefs):
     if head[:4] != b'NSO0':
         raise Fail('exefs/main is not a decrypted NSO. Extract the game files with your own keys first (decrypted exefs and romfs).')
     bid = head[0x40:0x54].hex()
-    if bid != want['main_build_id']:
-        raise Fail('This is a different version of the game (main build ID %s). This release supports %s (build ID %s).'
-                   % (bid, want['version'], want['main_build_id']))
+    want = build_for_id(bid)
+    if want is None:
+        supported = ', '.join('%s (build ID %s)' % (b['version'], b['main_build_id']) for b in builds)
+        raise Fail('This is a different version of the game (main build ID %s). This release supports %s.' % (bid, supported))
     names = list(want['sha256'])
     for i, n in enumerate(names):
         progress('verify', i, len(names), 'Checking your game files: %s' % n)
@@ -577,11 +609,11 @@ def exefs_patch_stamp(patches):
     return h.hexdigest()
 
 
-def site_addresses():
+def site_addresses(sites_rel=SITES):
     """main.sites: {module offset: kind} of every site but noinline (patch, inline, midhook, entryhook, dynimm, jtable)."""
     out = {}
     try:
-        lines = open(os.path.join(RECOMP, *SITES.split('/')), encoding='utf-8').read().splitlines()
+        lines = open(os.path.join(RECOMP, *sites_rel.split('/')), encoding='utf-8').read().splitlines()
     except OSError:
         return out
     for line in lines:
@@ -591,7 +623,7 @@ def site_addresses():
     return out
 
 
-def apply_exefs_patches(main_path, patches, mod_sites=()):
+def apply_exefs_patches(main_path, patches, mod_sites=(), sites_rel=SITES):
     """Write the patches into the plain main NSO (uncompressed segments) and fix the segment hashes in its header. A patch may not
     touch a site of main.sites or one a mod adds (collect_mod_sites)."""
     if not patches:
@@ -604,7 +636,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=()):
     for i in range(3):
         foff, moff, size = (int.from_bytes(data[0x10 + 0x10 * i + k:0x14 + 0x10 * i + k], 'little') for k in (0, 4, 8))
         segs.append((foff, moff, size))
-    sites = site_addresses()
+    sites = site_addresses(sites_rel)
     for where, kind, addr in mod_sites:
         sites.setdefault(addr - MODULES[0][2], '%s (%s)' % (kind, where))
     # Mods built for an emulator's LayeredFS (Eglantine and the like) put code and strings into the alignment gaps: text ends at
@@ -873,10 +905,10 @@ def flags_warning(word_at, off, lo, hi):
     return None
 
 
-def write_sites(main_path, mod_sites, build):
+def write_sites(main_path, mod_sites, build, sites_rel=SITES):
     """The site list main is lifted with: main.sites itself when no mod adds sites, else build/main.sites = main.sites plus the
     sites of the mods, each checked to lie in main's code."""
-    base = os.path.join(RECOMP, *SITES.split('/'))
+    base = os.path.join(RECOMP, *sites_rel.split('/'))
     if not mod_sites:
         return base
     with open(main_path, 'rb') as f:
@@ -1328,12 +1360,13 @@ def main():
         # fefw.exe is linked, so the old fefw.exe never maps a main patched for the build that replaces it
         plain, stage = os.path.join(game, 'exefs'), os.path.join(build, 'exefs')
         write_exefs(a.exefs, stage)
+        sites_rel = want.get('sites', SITES)
         patches = collect_exefs_patches(game, want['main_build_id'])
         mod_sites = collect_mod_sites(game, want['main_build_id'])
-        apply_exefs_patches(os.path.join(stage, 'main'), patches, mod_sites)
-        sites = write_sites(os.path.join(stage, 'main'), mod_sites, build)
+        apply_exefs_patches(os.path.join(stage, 'main'), patches, mod_sites, sites_rel)
+        sites = write_sites(os.path.join(stage, 'main'), mod_sites, build, sites_rel)
         stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],
-                 'tools': tool_stamp(variant, exefs_patch_stamp(patches), mod_sites_stamp(mod_sites))}
+                 'tools': tool_stamp(variant, exefs_patch_stamp(patches), mod_sites_stamp(mod_sites), sites_rel)}
         state_p = os.path.join(build, 'state.json')
         # another dump or another release (or no readable state): start over. Removing lift/ drops the modules' .lifted
         # markers too, so a changed lifter or main.sites lifts everything again, not only recompiles

@@ -31,6 +31,7 @@
 // rt_pool_overflow_mb from offset 1 GiB on (first fit; Free gives the place back). The allocator itself is left as it is: whatever fits in
 // the pool is placed exactly where it was before. 0 = off: such targets get offset -1 (the back end still backs them, but texture objects over
 // one of them cannot share its image), and above 1440p output the render is capped at half per side.
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 
 #include <algorithm>
@@ -62,7 +63,6 @@ namespace {
 constexpr const char* kTag = "fefw";
 constexpr const char* kGetScale = "_ZN2nn2oe23GetCurrentGraphicsScaleEv";
 constexpr const char* kViMaxRes = "_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE";
-constexpr uint64_t kConfigs = 0x223e0b0;   // 6 x std::shared_ptr<config>
 constexpr int kConfigCount = 6;
 // Configs 0 to 2 are the docked ones, 3 to 5 the handheld ones. The handheld ones differ from the docked in a few quality fields (+0x10
 // shadow size 1536 for 2048, and lighter effect factors and flags): what the console gives up in handheld mode. [fefw] quality = handheld
@@ -73,13 +73,9 @@ constexpr uint64_t kShadow = 0x10;
 constexpr int kMaxW = 3840, kMaxH = 2160;     // the game's own window textures and 2160p display size
 constexpr int kWideMaxW = 5120;               // the widest an output wider than 16:9 is drawn at, with the window size raised
 constexpr int64_t kWideRoomMb = 2048;         // the least room past the render-target pool for an output wider than 3840
-constexpr uint64_t kGraphicsPtr = 0x21e60d8;  // the graphics object (its pointer)
 // The constructor's (0x6464b0) copies of the seed size, each {s32 w, h}: in the object the display, current render, current output,
 // config render and config output sizes, and a global.
 constexpr uint64_t kObjSizes[] = {0x33f0, 0x33f8, 0x3400, 0x3408, 0x3410};
-constexpr uint64_t kSizeGlobal = 0x2243290;
-constexpr uint64_t kDisplayW = 0x1abc2c0;     // s32[4]: the display width by nn::vi's BufferMaxResolution (3 = 2160p)
-constexpr uint64_t kDisplayW2160 = kDisplayW + 3 * 4;
 
 struct Res {
     uint64_t base = 0;
@@ -336,7 +332,8 @@ bool is_seed_size(uint64_t at) {
 void raise_window_size(Res& r, uint32_t answer) {
     if (r.window_raised || r.raise_failed) return;
     uint64_t obj = 0;
-    if (mem::is_mapped(r.base + kGraphicsPtr, 8)) std::memcpy(&obj, reinterpret_cast<const void*>(r.base + kGraphicsPtr), 8);
+    const Addrs& a = addrs();
+    if (mem::is_mapped(r.base + a.graphics, 8)) std::memcpy(&obj, reinterpret_cast<const void*>(r.base + a.graphics), 8);
     if (!obj) return;   // asked before the graphics object is there: not the question this answers
     if (answer != 3) {
         r.raise_failed = true;
@@ -344,9 +341,9 @@ void raise_window_size(Res& r, uint32_t answer) {
                       "handheld mode gives 1)", answer);
         return;
     }
-    bool expected = is_seed_size(r.base + kSizeGlobal);
+    bool expected = is_seed_size(r.base + a.size_global);
     for (const uint64_t off : kObjSizes) expected = expected && is_seed_size(obj + off);
-    const uint64_t table = r.base + kDisplayW2160;
+    const uint64_t table = r.base + a.display_w + 3 * 4;
     int32_t display = 0;
     if (mem::is_mapped(table, 4)) std::memcpy(&display, reinterpret_cast<const void*>(table), 4);
     if (!expected || display != kMaxW || !mem::protect(table, 4, mem::Prot::RW)) {
@@ -358,7 +355,7 @@ void raise_window_size(Res& r, uint32_t answer) {
     const int32_t w = r.out_w;
     std::memcpy(reinterpret_cast<void*>(table), &w, 4);
     mem::protect(table, 4, mem::Prot::R);
-    std::memcpy(reinterpret_cast<void*>(r.base + kSizeGlobal), &w, 4);
+    std::memcpy(reinterpret_cast<void*>(r.base + a.size_global), &w, 4);
     for (const uint64_t off : kObjSizes) std::memcpy(reinterpret_cast<void*>(obj + off), &w, 4);
     r.window_raised = true;
     NXLOG_I(kTag, "ultrawide: window textures and 2160p display size %dx%d (the game's own: %dx%d)", w, kMaxH, kMaxW, kMaxH);
@@ -418,7 +415,7 @@ const char* quality_name(const Res& r) { return r.quality_from == 0 ? "docked" :
 
 uint64_t config_data(const Res& r, int i) {
     uint64_t p = 0;
-    const uint64_t slot = r.base + kConfigs + 16ull * i;
+    const uint64_t slot = r.base + addrs().configs + 16ull * i;
     if (!mem::is_mapped(slot, 8)) return 0;
     std::memcpy(&p, reinterpret_cast<const void*>(slot), 8);
     return p && mem::is_mapped(p, kConfigBytes) ? p : 0;

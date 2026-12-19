@@ -47,6 +47,7 @@
 //                dialogue and title screens stay at 16:9. (This port's own; no extra hook sites needed.)
 // Outputs narrower than 16:9 are not widened: fefw_res.cpp fits the output to 16:9 inside them and the window letterboxes it. Wider than
 // 3840 (the game's window textures; 5120x1440) fefw_res.cpp raises their size, up to 5120 wide.
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 
 #include <algorithm>
@@ -73,12 +74,10 @@ namespace {
 
 constexpr const char* kTag = "fefw";
 
-// ---- sites (module offsets) ---------------------------------------------------------------------------------------------------------
-constexpr uint64_t kCameraUpdate = 0xb51440;      // after the prologue of 0xb51420: x0 = the camera
+// ---- sites (module offsets; build-specific ones come from addrs() in fefw_addrs.h) --------------------------------------------------
 constexpr uint64_t kCamType = 0xc;                // u32: 0 = the perspective cameras the patch widens
 constexpr uint64_t kCamAspect = 0x70;             // f32 x2: aspect numerator, denominator (16, 9)
 constexpr uint64_t kProjSet = 0x576a10;           // `ret` of 0x5769d0: x0 + 0x10 = the 4x4 just copied (row major)
-constexpr uint64_t kLayoutLoadProjRet = 0x1389e9c;   // return address in Layout::Load (0x1389280) after its `bl 0x5769d0`
 constexpr uint64_t kLayoutDrawInfoOff = 0x100;    // nn::ui2d::DrawInfo inside the game's 0x9a0-byte layout wrapper
 constexpr uint64_t kLayoutRootPaneOff = 0xb0;     // nn::ui2d::Layout::m_pRootPane inside the layout wrapper (x19 + 176)
 constexpr uint64_t kLayoutLoadNameFpOff = 0x30;   // libc++ std::string (<name>.bflyt) on Layout::Load's stack frame (x29 - 48)
@@ -97,48 +96,12 @@ constexpr uint64_t kPaneGlbMtx = 0x70;            // 3x4 row major
 constexpr uint64_t kPaneParent = 0x18;            // nn::ui2d::Pane*: the parent (null at the root)
 constexpr uint64_t kPaneName = 0xb0;              // char[24 + 1] (0x56fd88 compares it with "RootPane" while walking up through +0x18)
 constexpr uint64_t kScissor = 0x5976d4;           // in 0x5975a0: s3 viewport x, s2 viewport w, s5 left edge, s7 width; x1 = draw info
-constexpr uint64_t kMarkersS1[] = {0xb81bfc, 0xd939cc, 0xd943c4, 0xd94528, 0xd94670, 0xd947b8, 0xd94900, 0xd94a44,
-                                   0xd94b88, 0xd94ccc, 0x1912700, 0x19131ec};   // `fmadd s1, s1, s2, s2` (s2 = 960)
-constexpr uint64_t kMarkerS2 = 0xa7f148;          // `fmadd s2, s2, s3, s3` (s3 = 960)
-constexpr uint64_t kEdgeMarker = 0x18f38c0;       // `fmul s3, s2, s1` (s2 = 960) in the off-screen indicator 0x18f3760
-// The world map. The spot drawer 0x156b8c0 draws the place icons and calls the route drawer 0x156d680 (at 0x156cb50). Every
-// position below comes from the world-to-screen helper 0xa7f080, whose x the marker hook (kMarkerS2) has already widened, so each test
-// compares a widened x with bounds made for 16:9; the hooks give the tests the output's width.
-//   spots   kSpotCull: x within -m..1920+m (m from the icon's size), else the spot is skipped (to 0x156bde0, the next spot);
-//           kSpotCull2: after the icon position is converted again, x within -100..2020, else skipped (0x156bdc0).
-//   routes  kRouteBounds: the route loop's bounds, x -50..1970 by y -50..1130, kept on the stack; a route outside is skipped.
-//           kRouteXTests, three groups with the same `fcmp s0, #0.0` / 1920 shape (s0 is overwritten with y after each):
-//             0x156df34, 0x156e674, 0x156f89c   the per-point loops that push the small route dots (skip that dot);
-//             0x156f37c ... 0x156f504, 0x156ffbc, 0x1570a98   one per route point (10): the first on screen draws the route
-//                                              (0x1570acc, the line strip); all off: the 12-point fallback below;
-//             0x1383588   in 0x13834b0, called only there (0x156f2c0 ... 0x156f370, 12 points, margin 0): x within -m..1920+m.
-constexpr uint64_t kSpotCull = 0x156bf44;         // `fcmp s1, s0`: s1 / s2 = left / right bound
-constexpr uint64_t kSpotCull2 = 0x156c0fc;        // `fcmp s0, s1`: s0 = x, against -100 then 2020
-constexpr uint64_t kRouteXTests[] = {0x156df34, 0x156e674, 0x156f89c,
-                                     0x156f37c, 0x156f3b4, 0x156f3ec, 0x156f424, 0x156f45c, 0x156f494, 0x156f4cc, 0x156f504,
-                                     0x156ffbc, 0x1570a98,
-                                     0x1383588};   // `fcmp s2, s0`, s0 = x
-// bounds at sp + 0x12c (x and y low, one slot) and sp + 0x128 (x high), both stored by `str w12, [sp, #0x124]` (y high)
-constexpr uint64_t kRouteBounds = 0x156d7fc;
-constexpr uint64_t kFxOrtho = 0xb768d4;           // in 0xb76680: x22 = the effect's screen size (s32 w, h), the ortho at sp + 0x80
-constexpr uint64_t kFxScissor1 = 0xb76bb0;        // `blr x8`: SetScissor(x0 = command wrapper, 0, 0, w, h) (vtable + 0x58)
-constexpr uint64_t kFxScissor2 = 0xb76cfc;
-constexpr uint64_t kFxEnd = 0xb76d9c;             // the epilogue
-constexpr uint64_t kStatGraph = 0x17d90b0;        // in 0x17d8e80 (the stat radar chart): after the 8 ring vertices are computed; sp + 0x20 = 8 x (x, y), sp + 0x10 = centre x
-// world / quest map: the dots batch (0x16bb860) and the route lines batch (0x16bd660), each between the renderer's batch start (0x19ca6c0)
-// and batch end (0x19ca3e0); the vertex pushes are inlined in between and the only calls are renderer state setters and vector growth
-constexpr uint64_t kDotsStart = 0x16bbe98;        // `ldr x0, [x0]`: [x0] = the 2D renderer, before its batch start
-constexpr uint64_t kDotsEnd = 0x16bcef8;          // the epilogue, after every batch of the function has ended
-constexpr uint64_t kLinesStart = 0x16bd704;       // `str wzr, [x8, x9]`: x0 = the 2D renderer, before its batch start
-constexpr uint64_t kLinesEnd = 0x16bdfbc;         // where every path out of the vertex loop meets, before the tail-called batch end
 // the 2D renderer's primitive buffer: vertices of 40 bytes (x, y f32 at +0, in 1920x1080 layout pixels), a push takes index count + 1
 // and writes the vertex only while count <= 0x3fffe
 constexpr uint64_t kPrimVerts = 0x4ac0;           // vertex array pointer
 constexpr uint64_t kPrimCount = 0x4b00;           // s32: the last index pushed
 constexpr uint32_t kPrimMaxIndex = 0x3ffff;
 constexpr uint64_t kPrimStride = 40;
-constexpr uint64_t kMovieTarget = 0x1904b5c;      // in 0x1904aa0, after the target is set: [x19] = command wrapper, x20 + 0x10 = s32 w, h
-constexpr uint64_t kMovieDraw = 0x1904c20;        // midhook: the draw is tail-called next (vtable + 0x110 with 3, 0)
 
 // the command wrapper's virtual functions (used by 0xb76680 and 0x1904aa0)
 constexpr uint64_t kVfViewport = 0x48;            // (x, y, w, h)
@@ -387,7 +350,7 @@ bool sync_hub_minimap(uint64_t scissor_pane, float delta) {
 
 bool maybe_widen_hud_on_load(::Ctx* c, const Wide& w) {
     if (!w.hud_enabled && !w.hud_log_all) return false;
-    if (c->x[30] != w.base + kLayoutLoadProjRet) return false;
+    if (c->x[30] != w.base + addrs().layout_load_proj_ret) return false;
     if (c->x[0] < kLayoutDrawInfoOff || c->x[29] < kLayoutLoadNameFpOff) return false;
     const uint64_t wrapper = c->x[0] - kLayoutDrawInfoOff;
     if (!mem::is_mapped(wrapper + kLayoutRootPaneOff, 8)) return false;
@@ -798,38 +761,39 @@ void wide_install(uint64_t base, int out_w, int out_h) {
     w.hud_mode = hm == "wide" ? "wide" : hm == "21:9" ? "21:9" : "16:9";
     w.hud_enabled = w.hud_delta > 0.5f;
     w.hud_log_all = config_get_bool("fefw", "ultrawide_hud_log", false);
+    const Addrs& a = addrs();
     auto add = [&](uint64_t off, InlineHookFn fn) { w.hooks.push_back(hook_add_inline(base + off, fn)); };
-    if (on("camera")) add(kCameraUpdate, &hook_camera);
+    if (on("camera")) add(a.camera_update, &hook_camera);
     if (on("ui")) add(kProjSet, &hook_projection);
     if (on("backdrop")) {
         add(kPictureCalc, &hook_picture_calc);
     }
     if (on("scissor")) add(kScissor, &hook_scissor);
     if (on("markers")) {
-        for (uint64_t off : kMarkersS1) add(off, &hook_marker_s1);
-        add(kMarkerS2, &hook_marker_s2);
-        add(kEdgeMarker, &hook_edge_marker);
-        add(kSpotCull, &hook_spot_cull);
-        add(kSpotCull2, &hook_spot_cull2);
-        for (uint64_t off : kRouteXTests) add(off, &hook_spot_cull2);   // the same squeeze of s0 for the two compares
-        add(kRouteBounds, &hook_route_bounds);
+        for (uint64_t off : a.markers_s1) add(off, &hook_marker_s1);
+        add(a.marker_s2, &hook_marker_s2);
+        add(a.edge_marker, &hook_edge_marker);
+        add(a.spot_cull, &hook_spot_cull);
+        add(a.spot_cull2, &hook_spot_cull2);
+        for (uint64_t off : a.route_x_tests) add(off, &hook_spot_cull2);   // the same squeeze of s0 for the two compares
+        add(a.route_bounds, &hook_route_bounds);
     }
-    if (on("statgraph")) add(kStatGraph, &hook_stat_graph);
+    if (on("statgraph")) add(a.stat_graph, &hook_stat_graph);
     if (on("maproutes")) {
-        add(kDotsStart, &hook_dots_start);
-        add(kDotsEnd, &hook_dots_end);
-        add(kLinesStart, &hook_lines_start);
-        add(kLinesEnd, &hook_lines_end);
+        add(a.dots_start, &hook_dots_start);
+        add(a.dots_end, &hook_dots_end);
+        add(a.lines_start, &hook_lines_start);
+        add(a.lines_end, &hook_lines_end);
     }
-    if (on("fx")) add(kFxOrtho, &hook_fx_ortho);
+    if (on("fx")) add(a.fx_ortho, &hook_fx_ortho);
     if (on("fx") && on("fxclip")) {
-        add(kFxScissor1, &hook_fx_scissor);
-        add(kFxScissor2, &hook_fx_scissor);
-        add(kFxEnd, &hook_fx_end);
+        add(a.fx_scissor1, &hook_fx_scissor);
+        add(a.fx_scissor2, &hook_fx_scissor);
+        add(a.fx_end, &hook_fx_end);
     }
     if (on("movie")) {
-        add(kMovieTarget, &hook_movie_target);
-        w.hooks.push_back(hook_add_mid(base + kMovieDraw, &hook_movie_draw));
+        add(a.movie_target, &hook_movie_target);
+        w.hooks.push_back(hook_add_mid(base + a.movie_draw, &hook_movie_draw));
     }
     const int hud_px = static_cast<int>(std::lround(out_h * 16.0 / 9.0 * static_cast<double>(w.hud_k)));
     NXLOG_I(kTag, "ultrawide: output %dx%d (%.3f:1, %.4fx 16:9): wider camera, menus / movies / 2D effects in the centred %dx%d, HUD %s (%dx%d), %zu hooks "

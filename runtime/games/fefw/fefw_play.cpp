@@ -27,6 +27,7 @@
 // decoder writes. The site at 0x1906550 makes w21 1. On that path the player sets its frame count (+0xff8) to 4 only after it made the
 // buffers (2 by default, 0x1903ae0), then registers 4 and the third is missing: the site at 0x1906634 sets the count first. nxnative-penis6's
 // patches.py makes the same two changes in the code.
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 #include "play_types.h"
 
@@ -64,20 +65,12 @@ namespace {
 
 constexpr const char* kTag = "fefw";
 
-constexpr uint64_t kGraphics = 0x21e60d8;          // [ptr] the graphics object
-constexpr uint64_t kTargetFps = 0x1dc;             // s32 in it: the target frame rate
+constexpr uint64_t kTargetFps = 0x1dc;             // s32 in graphics object: the target frame rate
 constexpr uint64_t kDisplayRate = 0x1d8;           // s32 in it: the display rate the present interval counts in (60)
 constexpr uint64_t kMaxInterval = 0x1e0;           // s32 in it: the longest present interval (5)
-constexpr uint64_t kGameplayTargetStore = 0x7bf1c0;  // inline: `str w9, [x8, #0x1dc]`, w9 = 30
-constexpr uint64_t kTimeManager = 0x22a6130;       // [ptr] app::time::Manager
 constexpr uint64_t kTmReal = 0x18;                 // s64: real time, ticks
 constexpr uint64_t kTmGame = 0x48;                 // s64: game time of step channel 0, ticks
 constexpr uint64_t kTmStep = 0x44;                 // f32: the last step, frames of 1/59.94 s
-constexpr uint64_t kStepChoice = 0x180ef44;        // inline in the step (0x180eea0), before its clamp: s0 measured, s1 the chosen step
-constexpr uint64_t kCursorStepX = 0x7358b8;        // inline in game::map::Cursor::Impl::Tick: s0 = 60 / target (x movement)
-constexpr uint64_t kCursorStepY = 0x735934;        // the same for the other axis
-constexpr uint64_t kMovieSelect = 0x1906550;       // inline: after `ldrb w21, [x19, x8]`, the player's frame path (+0x1318)
-constexpr uint64_t kMovieCount = 0x1906634;        // inline: after the frame buffer object's init, before its buffers are made (0x1906640)
 constexpr uint64_t kMovieStorage = 0xc10;          // s32 in the player: 1 = frames in CPU buffers
 constexpr uint64_t kMovieFrames = 0xff8;           // s64 in the player: the frame buffers to make on that path
 
@@ -139,8 +132,8 @@ void hook_step_choice(::Ctx* c, uint64_t, void*) {
     State& s = st();
     uint64_t tm = 0, gfx = 0;
     int32_t target = 0;
-    if (!rd(s.base + kTimeManager, &tm) || c->x[19] != tm) return;
-    if (!rd(s.base + kGraphics, &gfx) || !rd(gfx + kTargetFps, &target) || target <= 0) return;
+    if (!rd(s.base + addrs().time_manager, &tm) || c->x[19] != tm) return;
+    if (!rd(s.base + addrs().graphics, &gfx) || !rd(gfx + kTargetFps, &target) || target <= 0) return;
     const float period = 60.0f / static_cast<float>(target), e = c->v[0].f[0], chosen = c->v[1].f[0];
     if (s.smooth) {
         if (!(e > 0.0f) || e > 8.0f * period) {
@@ -170,7 +163,7 @@ void hook_cursor_step(::Ctx* c, uint64_t, void*) {
     const float nominal = c->v[0].f[0];
     uint64_t tm = 0;
     float step = 0;
-    if (!(nominal > 0.0f) || !rd(s.base + kTimeManager, &tm) || !rd(tm + kTmStep, &step) || !(step > 0.0f)) return;
+    if (!(nominal > 0.0f) || !rd(s.base + addrs().time_manager, &tm) || !rd(tm + kTmStep, &step) || !(step > 0.0f)) return;
     const float used = std::min(step, 4.0f * nominal);
     c->v[0].f[0] = used;
     s.cursor_ratio_milli.fetch_add(static_cast<uint64_t>(used / nominal * 1000.0f), std::memory_order_relaxed);
@@ -214,14 +207,14 @@ void clock_thread() {
         int64_t real = 0, game = 0;
         float step = 0;
         int32_t target = 0, display = 0;
-        if (!rd(s.base + kTimeManager, &tm) || !rd(tm + kTmReal, &real) || !rd(tm + kTmGame, &game) || !rd(tm + kTmStep, &step)) {
+        if (!rd(s.base + addrs().time_manager, &tm) || !rd(tm + kTmReal, &real) || !rd(tm + kTmGame, &game) || !rd(tm + kTmStep, &step)) {
             have = false;
             nw = 0;
             std::lock_guard<std::mutex> lk(g_clock_mu);
             g_clock.valid = false;
             continue;
         }
-        if (rd(s.base + kGraphics, &gfx)) {
+        if (rd(s.base + addrs().graphics, &gfx)) {
             rd(gfx + kTargetFps, &target);
             rd(gfx + kDisplayRate, &display);
         }
@@ -286,7 +279,7 @@ void rate_thread() {
         Sleep(100);
         uint64_t gfx = 0;
         int32_t display = 0;
-        if (!rd(s.base + kGraphics, &gfx) || !rd(gfx + kDisplayRate, &display) || display <= 0) continue;
+        if (!rd(s.base + addrs().graphics, &gfx) || !rd(gfx + kDisplayRate, &display) || display <= 0) continue;
         const double hz = present_interval_hz_override();
         if (hz > 0 && hz != display) {
             NXLOG_W(kTag, "the game's display rate is now %d: the runtime follows (fps120)", display);
@@ -316,7 +309,8 @@ void play_install(uint64_t base, play::GameHost*, const play::Settings&) {
     twprobe_start(base);
     s.fps60 = config_get_bool("fefw", "fps60", false);
     s.fps120 = config_get_bool("fefw", "fps120", false);
-    if (s.fps60 || s.fps120) s.hook = hook_add_inline(base + kGameplayTargetStore, &hook_gameplay_target);
+    const Addrs& a = addrs();
+    if (s.fps60 || s.fps120) s.hook = hook_add_inline(base + a.store_gameplay, &hook_gameplay_target);
     // The game only runs at its target when the frame limit lets that many frames through: the shipped [display] fps_limit = 60 held fps120 at
     // 60 without a word in the log. The floor raises a numeric limit below the target (play mode logs it); "auto" and vsync keep the display's say
     // and get a warning there.
@@ -335,15 +329,15 @@ void play_install(uint64_t base, play::GameHost*, const play::Settings&) {
                 static_cast<double>(q.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart));
     }
     // always installed: frame_step (fefw_frame.cpp) runs from it, and the F1 menu switches frame_fixes while the game runs
-    s.step_hook = hook_add_inline(base + kStepChoice, &hook_step_choice);
+    s.step_hook = hook_add_inline(base + a.step_choice, &hook_step_choice);
     frame_install(base);   // fefw_frame.cpp: after the gameplay target hook, both see the same store
     if (config_get_bool("fefw", "cursor_real_time", true)) {
-        s.cursor_x = hook_add_inline(base + kCursorStepX, &hook_cursor_step);
-        s.cursor_y = hook_add_inline(base + kCursorStepY, &hook_cursor_step);
+        s.cursor_x = hook_add_inline(base + a.cursor_step_x, &hook_cursor_step);
+        s.cursor_y = hook_add_inline(base + a.cursor_step_y, &hook_cursor_step);
     }
     if (media::movie_decoder_enabled()) {
-        s.movie_select = hook_add_inline(base + kMovieSelect, &hook_movie_select);
-        s.movie_count = hook_add_inline(base + kMovieCount, &hook_movie_count);
+        s.movie_select = hook_add_inline(base + a.movie_select, &hook_movie_select);
+        s.movie_count = hook_add_inline(base + a.movie_count, &hook_movie_count);
     }
     const int64_t period = config_get_int("fefw", "clock_log", 10);
     g_clock_period.store(static_cast<int>(std::clamp<int64_t>(period, 0, 3600)));

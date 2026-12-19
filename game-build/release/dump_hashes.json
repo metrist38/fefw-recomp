@@ -12,5 +12,27 @@
     "rtld": "376589bd64cc13d737de855f6c40cdecd5a4f57b366f4b90cec31342835d9b30",
     "main.npdm": "82c588db879e28895474813f060698cf8dc09f2d61393211d9f20aa03b342554"
   },
-  "main_plain_sha256": "980c9be010166d7c79428bb2d373dbbd1c6ebfe47a206710bcf8b6d60d2a3736"
+  "main_plain_sha256": "980c9be010166d7c79428bb2d373dbbd1c6ebfe47a206710bcf8b6d60d2a3736",
+  "builds": [
+    {
+      "version": "update 131072",
+      "main_build_id": "db93b0125f4850601d61c3edde012f8eb2ecfe77",
+      "sites": "games/fefw/main.sites",
+      "sha256": {
+        "main": "616e7d906936ea4c2d908d0553cf69779e60242d769c40722267ee8bcb98e79a",
+        "main.npdm": "82c588db879e28895474813f060698cf8dc09f2d61393211d9f20aa03b342554"
+      },
+      "main_plain_sha256": "980c9be010166d7c79428bb2d373dbbd1c6ebfe47a206710bcf8b6d60d2a3736"
+    },
+    {
+      "version": "update 196608",
+      "main_build_id": "bde67cf40e0fe77113188f3aa9d01dd545c6b536",
+      "sites": "games/fefw/main_196608.sites",
+      "sha256": {
+        "main": "42ee38dd931692613dbbb40cdcd4ada440be8a20bd8adc7ec7a1288d71c5cfbd",
+        "main.npdm": "5293b75d584d187fd4d512caec29e6c3c8a8759440121f181ff89d07acc28593"
+      },
+      "main_plain_sha256": "f008012fa81bc8471df99eeae2a813352abb83f4e6e6031fe67f298b00877ec2"
+    }
+  ]
 }

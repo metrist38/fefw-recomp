@@ -15,6 +15,7 @@ from nxrecomp.config import GameConfig, ModuleSpec          # noqa: E402
 
 BUILDS = {
     'DB93B0125F4850601D61C3EDDE012F8EB2ECFE77': '131072',
+    'BDE67CF40E0FE77113188F3AA9D01DD545C6B536': '196608',
 }
 
 
@@ -61,6 +62,18 @@ class Config(GameConfig):
     hot_order = 'hot.txt'
     # small hot callees copied into their hot callers' translation units (inline.txt's header)
     inline_edges = 'inline.txt'
+    # Per-build overrides for main when lifting update 196608 (1.2.0 / DLC Wave 2)
+    build_overrides = {
+        'BDE67CF40E0FE77113188F3AA9D01DD545C6B536': {
+            'hot_order': 'hot_196608.txt',
+            'inline_edges': 'inline_196608.txt',
+            'inline_replace': {
+                0x71000c6a60: ('nx_hle_zstd_multiframe(c, NX_ORIG);', (0xd503237f, 0xd10483ff, 0xa90c7bfd, 0xa90d6ffc)),
+                0x71019a7fc0: ('nx_hle_cull_view_box(c, NX_ORIG);', (0xad400420, 0xb940f408, 0x34000288, 0x3dc00402)),
+                0x71019afe80: ('nx_hle_cull_cylinder_box(c, NX_ORIG);', (0x3942c008, 0x36000608, 0x3dc01c07, 0xad400021)),
+            },
+        },
+    }
     # rtld's process entry (0x0): this rtld has an FDE there, Pokopia's has none; listed so discovery roots it either way
     extra_entries = {'rtld': [0x0]}
     patches = None

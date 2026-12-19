@@ -41,6 +41,7 @@
 #include "nxrt/play.h"
 #include "nxrt/runtime.h"
 
+#include "fefw/fefw_addrs.h"
 #include "fefw/fefw_game.h"   // the Fortune's Weave game module (runtime/games/fefw)
 #include "fefw_cpu.h"         // the CPU features the lifted code needs (per build: FMA3 + AVX or SSE4.2 + POPCNT; CX16), checked first
 #include "fefw_paths.h"       // FEFW_EXEFS_DEFAULT, FEFW_MAIN_DEFAULT, FEFW_ROMFS_DEFAULT (game-build/fefw/CMakeLists.txt)
@@ -146,6 +147,21 @@ uint32_t nso_flags(const std::string& path) {
         std::fclose(f);
     }
     return flags;
+}
+
+// NSO build ID (20 bytes at 0x40), lowercase hex; empty when unreadable or not NSO0.
+std::string nso_build_id(const std::string& path) {
+    std::string out;
+    if (FILE* f = _wfopen(widen_utf8(path).c_str(), L"rb")) {
+        uint8_t h[0x54] = {};
+        if (std::fread(h, 1, sizeof h, f) == sizeof h && !std::memcmp(h, "NSO0", 4)) {
+            char buf[41];
+            for (int i = 0; i < 20; ++i) std::snprintf(buf + i * 2, 3, "%02x", h[0x40 + i]);
+            out.assign(buf, 40);
+        }
+        std::fclose(f);
+    }
+    return out;
 }
 
 // [boot] press = "A@12,A@20:500,PLUS@30,A#1500": scripted controller presses on player 1 (pkp_main.cpp has the same syntax).
@@ -373,15 +389,18 @@ int fefw_run(int argc, char** argv) {
     const std::string exefs = fs_path("exefs", exefs_arg, FEFW_EXEFS_DEFAULT);
     const std::string main_nso = fs_path("main", main_arg, FEFW_MAIN_DEFAULT);
     const std::string romfs = fs_path("romfs", romfs_arg, FEFW_ROMFS_DEFAULT);
+    const std::string main_path = !main_nso.empty() ? main_nso : exefs + "\\main";
+    const std::string main_bid = nso_build_id(main_path);
+    if (!main_bid.empty()) nxrt::games::fefw::select_build_by_id(main_bid.c_str());
     nxrt::config_set("process", "program_id", "0x04007EF01F8AE000");     // GetInfo(ProgramId); an ini value or the environment still wins
-    // the complete RomFS of update 131072 (base and update merged): 252,686 files. Dumps well short of it crash at boot (#64: 157,847 is the
-    // base game's RomFS, 221,339 a partial copy); services/fs.cpp names the cause in the crash report. 0 turns the check off.
-    if (!nxrt::config_has("fs", "romfs_files")) nxrt::config_set("fs", "romfs_files", "252686");
+    // the complete RomFS of the active update (base and update merged): 252,686 (131072) or 253,086 (196608) files. Dumps well short of
+    // it crash at boot (#64); services/fs.cpp names the cause in the crash report. 0 turns the check off.
+    if (!nxrt::config_has("fs", "romfs_files")) nxrt::config_set("fs", "romfs_files", nxrt::games::fefw::current_romfs_files());
     NXLOG_I("boot", "fefw.exe build: %s", fefw_cpu::build_name(g_cpu_needs));
     nxrt::cpu::set_game_build(fefw_cpu::build_name(g_cpu_needs));   // the F1 menu's Debug page shows it
     NXLOG_I("boot", "CPU: %s", nxrt::cpu::summary_line().c_str());
-    NXLOG_I("boot", "%s (update %s): exefs '%s', main '%s', romfs '%s'", nxrt::game::info().title, nxrt::game::info().version, exefs.c_str(),
-            main_nso.c_str(), romfs.c_str());
+    NXLOG_I("boot", "%s (update %s, main %s): exefs '%s', main '%s', romfs '%s'", nxrt::game::info().title,
+            nxrt::games::fefw::current_version(), main_bid.empty() ? "?" : main_bid.c_str(), exefs.c_str(), main_nso.c_str(), romfs.c_str());
     // a folder, or a .nup package served as the RomFS image; without either the game aborts in its first fs call (issue 142)
     if (!dir_exists(romfs) && !file_exists(romfs)) die_romfs(romfs);
 
