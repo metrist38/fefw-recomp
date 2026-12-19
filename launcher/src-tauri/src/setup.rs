@@ -460,7 +460,7 @@ fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
 /// The last `fefw_build.py --check`: (done.json mtime and size, fefw.exe mtime, mods_fingerprint) -> current. The tools do not
 /// change while the launcher runs and a finished build rewrites done.json, so one Python run per finished build is enough, unless
 /// the code mods change: their exefs patches and hook sites are part of the build stamp.
-type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64);
+type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64, Option<String>);
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
 
 /// Switch NSO executable filenames that emulators/consoles load from a mod's `exefs/` (fefw_build.py `SWITCH_NSO_RE`).
@@ -678,7 +678,8 @@ pub(crate) fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
     let done = p.in_game(&["build", "done.json"]);
     let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
-    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_fingerprint(&p.mods()));
+    let sel_bid = main_header(p).map(|(b, _, _)| b);
+    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_fingerprint(&p.mods()), sel_bid);
     if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
             return *b;
@@ -686,6 +687,9 @@ pub(crate) fn package_build_ok(p: &Paths) -> bool {
     }
     let mut cmd = Command::new(p.python());
     cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
+    if p.exefs.join("main").is_file() {
+        cmd.arg("--exefs").arg(&p.exefs);
+    }
     // the build for this processor (cpu.rs): a fefw.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
         cmd.args(["--cpu", v]);
@@ -1420,8 +1424,16 @@ fn prepare_step(r: &Runner, p: &Paths, jobs: usize, runner_setting: &str) -> Res
     }
 }
 
-/// File count of the complete RomFS for the supported version (matches `game-build/fefw/src/fefw_main.cpp`).
+/// File count of the complete RomFS for each supported version (matches `runtime/games/fefw/fefw_addrs.cpp`).
 const EXPECTED_ROMFS_FILES: u64 = 252_686;
+const EXPECTED_ROMFS_FILES_196608: u64 = 253_086;
+
+fn expected_romfs_files(p: &Paths) -> u64 {
+    if main_header(p).is_some_and(|(bid, _, _)| same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536")) {
+        return EXPECTED_ROMFS_FILES_196608;
+    }
+    EXPECTED_ROMFS_FILES
+}
 
 /// Counts regular files under `root`, stopping once `limit` is reached. Returns `Ok(None)` if `cancel` is set.
 fn count_dir_files(root: &Path, limit: u64, cancel: &AtomicBool) -> Result<Option<u64>, String> {
@@ -1501,7 +1513,7 @@ fn verify_romfs_expected(r: &Runner, p: &Paths, expected: u64) -> Result<bool, S
 }
 
 fn verify_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
-    verify_romfs_expected(r, p, EXPECTED_ROMFS_FILES)
+    verify_romfs_expected(r, p, expected_romfs_files(p))
 }
 
 fn run_steps(r: &Runner, p: &Paths, jobs: usize, runner_setting: &str) -> Result<bool, String> {

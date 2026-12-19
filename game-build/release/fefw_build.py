@@ -196,12 +196,15 @@ def tree_hash(root, rels):
 SHADER_TRANSLATOR_VERSION = 4
 
 
-def tool_stamp(variant, patch_stamp=None, sites_stamp=None, sites_rel=SITES):
+def tool_stamp(variant, patch_stamp=None, sites_stamp=None, sites_rel=SITES, build_id=None):
     """The part of the build stamp this package decides: a release that changes any of it rebuilds fefw.exe. The processor
     variant is in it as well, so a fefw.exe built for the other one is rebuilt. The exefs patches of
     the installed mods (exefs_patch_stamp) and their hook sites (mod_sites_stamp) are in it only when there are any, so a build without
     them keeps its old stamp."""
-    stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [sites_rel]), 'sdk': tree_hash(SDK, SDK_FILES),
+    lifter_files = list(LIFTER)
+    if build_id and build_id.lower()[:40] == 'bde67cf40e0fe77113188f3aa9d01dd545c6b536':
+        lifter_files.extend(['games/fefw/hot_196608.txt', 'games/fefw/inline_196608.txt'])
+    stamp = {'lifter': tree_hash(RECOMP, lifter_files), 'sites': tree_hash(RECOMP, [sites_rel]), 'sdk': tree_hash(SDK, SDK_FILES),
              'runtime': sha256(os.path.join(SDK, 'fefw_rt.lib')), 'cxxflags': cxxflags(variant), 'cpu': variant,
              'modules': [list(m) for m in MODULES]}
     if patch_stamp:
@@ -257,7 +260,17 @@ def pick_variant(want):
                   "an AMD FX of 2011 or newer)." % ', '.join(f.replace('cx16', 'CMPXCHG16B').replace('sse4_2', 'SSE4.2').upper() for f in missing))
 
 
-def check(game, variant):
+def read_main_build_id(exefs):
+    """20-byte NSO build ID (lowercase hex) of exefs/main, or None when unreadable or not NSO0."""
+    try:
+        with open(os.path.join(exefs, 'main'), 'rb') as f:
+            head = f.read(0x54)
+    except OSError:
+        return None
+    return head[0x40:0x54].hex() if len(head) >= 0x54 and head[:4] == b'NSO0' else None
+
+
+def check(game, variant, exefs=None):
     """Whether fefw.exe and <game>/build/done.json were built with this package's tools for this processor: (current, reason)."""
     if not os.path.isfile(os.path.join(game, 'fefw.exe')):
         return False, 'fefw.exe is not built yet'
@@ -266,6 +279,10 @@ def check(game, variant):
         return False, 'fefw.exe has no finished build record'
     if done.get('format') != FORMAT or not isinstance(done.get('tools'), dict):
         return False, 'fefw.exe was built by an older release'
+    if exefs:
+        sel_bid = read_main_build_id(exefs)
+        if sel_bid and done.get('main_build_id', '').lower()[:40] != sel_bid:
+            return False, 'the selected dump is a different game update than the built fefw.exe'
     try:
         builds = load_builds()
         matched = build_for_id(done.get('main_build_id')) or builds[0]
@@ -276,7 +293,7 @@ def check(game, variant):
         sites_stamp = mod_sites_stamp(mod_sites)
     except Fail as e:
         return False, str(e)
-    want = tool_stamp(variant, patch_stamp, sites_stamp, sites_rel)
+    want = tool_stamp(variant, patch_stamp, sites_stamp, sites_rel, bid)
     changed = [k for k in sorted(set(want) | set(done['tools'])) if done['tools'].get(k) != want.get(k)]
     if changed == ['mod_sites'] and mod_sites_lifted(game, bid, mod_sites):
         changed = []                     # a mod with sites was removed or switched off: fefw.exe still has every site the rest need
@@ -1322,7 +1339,7 @@ def main():
             ap.error('--check needs --game')
         variant, why = pick_variant(a.cpu)
         try:
-            current, reason = check(os.path.abspath(a.game), variant) if variant else (False, why)
+            current, reason = check(os.path.abspath(a.game), variant, a.exefs) if variant else (False, why)
         except OSError as e:                 # a tool file that cannot be read: Set up then runs and names it
             current, reason = False, 'cannot read the build tools: %s' % e
         print(json.dumps({'current': current, 'reason': reason}), flush=True)
@@ -1366,7 +1383,7 @@ def main():
         apply_exefs_patches(os.path.join(stage, 'main'), patches, mod_sites, sites_rel)
         sites = write_sites(os.path.join(stage, 'main'), mod_sites, build, sites_rel)
         stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],
-                 'tools': tool_stamp(variant, exefs_patch_stamp(patches), mod_sites_stamp(mod_sites), sites_rel)}
+                 'tools': tool_stamp(variant, exefs_patch_stamp(patches), mod_sites_stamp(mod_sites), sites_rel, want['main_build_id'])}
         state_p = os.path.join(build, 'state.json')
         # another dump or another release (or no readable state): start over. Removing lift/ drops the modules' .lifted
         # markers too, so a changed lifter or main.sites lifts everything again, not only recompiles
