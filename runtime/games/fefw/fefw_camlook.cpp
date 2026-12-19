@@ -22,6 +22,7 @@
 #include <cstring>
 
 #include "fefw_game.h"
+#include "fefw_addrs.h"
 #include "nxrt/config.h"
 #include "nxrt/hooks.h"
 #include "nxrt/jc2_mouse.h"
@@ -35,7 +36,6 @@ namespace nxrt::games::fefw {
 namespace {
 
 constexpr const char* kTag = "fefw-look";
-constexpr uint64_t kCameraSite = 0xd39ca4;   // inline: before the camera copies yaw / pitch into its transform vector (x19 = the camera)
 constexpr uint64_t kYaw = 0x340, kPitch = 0x344, kPitchMin = 0x2b4, kPitchMax = 0x2b8;
 
 struct State {
@@ -104,7 +104,7 @@ void camlook_install(uint64_t base, play::GameHost* host) {
     s.log = config_get_bool("fefw", "mouse_look_log", false);
     s.host = host;
     if (!s.on) return;
-    hook_add_inline(base + kCameraSite, &on_camera);
+    hook_add_inline(base + addrs().camera_site, &on_camera);
     NXLOG_I(kTag, "mouse look for the base and dungeon camera: on (log %d)", s.log ? 1 : 0);
 }
 

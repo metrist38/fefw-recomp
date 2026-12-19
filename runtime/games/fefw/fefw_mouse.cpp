@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 #include "nxrt/config.h"
 #include "nxrt/jc2_mouse.h"
@@ -34,7 +35,6 @@ namespace nxrt::games::fefw {
 namespace {
 
 constexpr const char* kTag = "fefw";
-constexpr uint64_t kInputGot = 0x216a4b0;   // GOT slot: the address of the input object's pointer
 constexpr uint64_t kMouseMgr = 0x2c8;
 
 uint64_t g_base = 0;
@@ -52,7 +52,7 @@ template <class T> bool rd(uint64_t a, T* out) {
 
 uint64_t mouse_mgr() {
     uint64_t var = 0, input = 0;
-    if (!g_base || !rd(g_base + kInputGot, &var) || !rd(var, &input) || !input) return 0;
+    if (!g_base || !rd(g_base + addrs().input_got, &var) || !rd(var, &input) || !input) return 0;
     return mem::is_mapped(input + kMouseMgr, 0x100) ? input + kMouseMgr : 0;
 }
 

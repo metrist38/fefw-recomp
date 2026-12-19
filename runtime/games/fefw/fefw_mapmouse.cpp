@@ -51,6 +51,7 @@
 #include <mutex>
 #include <string>
 
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 #include "nxrt/config.h"
 #include "nxrt/hooks.h"
@@ -64,23 +65,6 @@ namespace nxrt::games::fefw {
 namespace {
 
 constexpr const char* kTag = "fefw-map";
-constexpr uint64_t kCursorTick = 0x735020;          // entry hook: game::map::Cursor::Impl::Tick (x0 = the cursor)
-constexpr uint64_t kWorldToScreenSite = 0xa7f148;   // inline in 0xa7f080 (x1 = view, x2 = projection)
-// inline in the Tick, where the frame's movement is added to the position (`ldr q0, [sp, #0xa0]`; x19 = the cursor): sp + 0xa0 holds the
-// position (x, y, z), sp + 0xc0 the movement in world units, already through the dead band, the curve and the camera's turn. The map's
-// bounds and the snap to a cell's centre come after it.
-constexpr uint64_t kMoveSite = 0x735a1c;
-// inline in the Tick where the stick and mouse paths meet (`fcmp s9, #0.0`): s9 / s8 are the frame's motion on the two axes after the
-// dead band and the curve; both zero skips the movement (`str xzr, [x19, #0xb0]`, then on to 0x735b80). While the cursor is steered, a
-// motion too small to matter makes the Tick take the movement, which on_move then replaces with the way to the target.
-constexpr uint64_t kMotionSite = 0x73587c;
-// The world map's cursor (see the top): in its mouse path 0x1341620, right after 0x1342730 has put the frame's movement at sp + 0x10
-// (x, y, z, 0; x19 = the cursor); all zero skips 0x1342090
-constexpr uint64_t kGmapGateSite = 0x13417e0;
-// in 0x1342090, right after the movement is added to the position (`str q0, [x19, x22]`; x22 = 0x150 in the mouse controls, 0x50 with the
-// stick); the bounds come after
-constexpr uint64_t kGmapMoveSite = 0x134235c;
-constexpr uint64_t kGmapSpots = 0x2209740;          // [[this] + 8] + 0x30 .. + 0x38: the places (pointers); a place's point at +0x20
 
 struct Camera {
     uint64_t view_ptr = 0, proj_ptr = 0;
@@ -319,13 +303,12 @@ float centre_of(int cell) { return static_cast<float>(cell + 256) * 5.0f + 2.5f 
 // (x0 = the records, s0 / s1 = world x / z; 0x750a40, a cell's ground point, calls it); the records are at [[0x220a328] + 0xf010].
 // A point's height comes from the triangle of its cell it lies in (between two corners and the centre): a bilinear patch through the two
 // corners and the centre, as 0x7c8eb0 computes it.
-constexpr uint64_t kTerrainOwner = 0x220a328;
 constexpr uint64_t kTerrainHeights = 0xf010;
 constexpr int kTerrainCells = 32;
 constexpr size_t kTerrainBytes = kTerrainCells * kTerrainCells * 0x14;
 
 uint64_t terrain_heights(uint64_t base) {
-    const uint64_t owner_at = base + kTerrainOwner;
+    const uint64_t owner_at = base + addrs().terrain_owner;
     if (!mem::is_mapped(owner_at, 8)) return 0;
     uint64_t owner = 0;
     std::memcpy(&owner, reinterpret_cast<const void*>(owner_at), 8);
@@ -409,7 +392,7 @@ bool ray_to_terrain(const double p[2][3], uint64_t heights, float* wx, float* wz
 
 // The world map's place nearest (x, z) on the ground plane within `reach`, as 0x13413c0 measures it: false when none.
 bool gmap_nearest_spot(uint64_t base, float x, float z, float reach, float* sx, float* sz) {
-    const uint64_t at = base + kGmapSpots;
+    const uint64_t at = base + addrs().gmap_spots;
     if (!mem::is_mapped(at, 8)) return false;
     uint64_t owner = 0, mgr = 0;
     std::memcpy(&owner, reinterpret_cast<const void*>(at), 8);
@@ -466,14 +449,15 @@ void mapmouse_install(uint64_t base) {
     if (pin != "lstick" && pin != "rstick") NXLOG_W(kTag, "[fefw] map_pin_button = %s: not lstick or rstick; using lstick", pin.c_str());
     if (!s.on && !s.log) return;
     s.base = base;
-    hook_add_entry(base + kCursorTick, &on_cursor_tick);
-    hook_add_inline(base + kWorldToScreenSite, &on_world_to_screen);
+    const Addrs& a = addrs();
+    hook_add_entry(base + a.cursor_tick, &on_cursor_tick);
+    hook_add_inline(base + a.world_to_screen_site, &on_world_to_screen);
     if (s.exact) {
-        hook_add_inline(base + kMoveSite, &on_move);
-        hook_add_inline(base + kMotionSite, &on_motion);
+        hook_add_inline(base + a.move_site, &on_move);
+        hook_add_inline(base + a.motion_site, &on_motion);
     }
-    hook_add_inline(base + kGmapGateSite, &on_gmap_gate);
-    hook_add_inline(base + kGmapMoveSite, &on_gmap_move);
+    hook_add_inline(base + a.gmap_gate_site, &on_gmap_gate);
+    hook_add_inline(base + a.gmap_move_site, &on_gmap_move);
     NXLOG_I(kTag, "map cursor follows the pointer: %s (log %d%s%s)", s.on ? "on" : "off", s.log ? 1 : 0, s.test_file.empty() ? "" : ", test pointer from ",
             s.test_file.c_str());
 }

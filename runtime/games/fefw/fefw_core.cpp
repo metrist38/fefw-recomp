@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fire Emblem: Fortune's Weave, the core part of the game module (fefw_game.h): the data part plus the title facts. Needs the runtime
 // library, not the graphics one.
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 
 #include <zstd.h>
@@ -95,7 +96,7 @@ bool auto_slot_readable(const char* label, const char* path, const unsigned char
 void title_defaults(services::TitleProfile& p) {
     p.program_id = data_info().program_id;
     p.name = data_info().title;
-    p.display_version = data_info().version;
+    p.display_version = current_version();
     p.supported_languages = data_info().languages;
     p.account_save_size = 0x4000000;
     p.account_save_journal = 0x4000000;

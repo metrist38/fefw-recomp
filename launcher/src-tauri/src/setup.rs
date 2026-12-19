@@ -360,6 +360,21 @@ fn mods_missing_from(p: &Paths, list: &Path) -> Vec<String> {
     names
 }
 
+/// Build ID of the selected dump's `exefs/main`, falling back to the prepared `plain_exefs/main`.
+fn selected_main_build_id(p: &Paths) -> Option<String> {
+    read_nso_build_id(&p.exefs.join("main")).or_else(|| read_nso_build_id(&p.plain_exefs().join("main")))
+}
+
+/// The repo's base site list for the dump's build of main: main_196608.sites for update 196608, else main.sites.
+fn own_sites_path(p: &Paths) -> PathBuf {
+    let dir = p.repo.join("recomp").join("games").join("fefw");
+    let alt = dir.join("main_196608.sites");
+    if selected_main_build_id(p).is_some_and(|bid| same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536")) && alt.is_file() {
+        return alt;
+    }
+    dir.join("main.sites")
+}
+
 /// The site list the lift uses and the last lift used: work/build/fefw/main_with_mods.sites when Set up wrote one, else
 /// main.sites itself. The configure-time copy beside the libraries (work/build/fefw/main.sites) is not used: CMake writes it
 /// before compiling, so a lift that was paused or failed already looks complete there while the libraries are still the old ones.
@@ -368,7 +383,7 @@ fn lift_sites_path(p: &Paths) -> PathBuf {
     if combined.is_file() {
         combined
     } else {
-        p.repo.join("recomp").join("games").join("fefw").join("main.sites")
+        own_sites_path(p)
     }
 }
 
@@ -385,7 +400,7 @@ fn site_lines(path: &Path) -> Option<std::collections::HashSet<String>> {
 /// is still in the code. Comments do not count. CMake writes the copy before compiling; a Set up lift that was paused or failed
 /// is caught by cpu_variant.txt instead (lift_variant_ok). False when either list is missing (nothing to compare).
 fn lifted_sites_stale(p: &Paths) -> bool {
-    let own = p.repo.join("recomp").join("games").join("fefw").join("main.sites");
+    let own = own_sites_path(p);
     let (Some(want), Some(lifted)) = (site_lines(&own), site_lines(&p.libs().join("main.sites"))) else { return false };
     let hook = |l: &str| l.split(' ').next().is_some_and(|kind| MOD_SITE_KINDS.contains(&kind));
     !want.is_subset(&lifted) || lifted.difference(&want).any(|l| !hook(l))
@@ -423,7 +438,7 @@ fn lift_done(p: &Paths) -> bool {
 /// Checkout: the site list the lift uses, main.sites plus the mods' sites (written only when it changes, since the lift depends on
 /// the file). Without mod sites it is main.sites itself. A problem in a .sites file stops Set up with its message.
 fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
-    let own_path = p.repo.join("recomp").join("games").join("fefw").join("main.sites");
+    let own_path = own_sites_path(p);
     let extra = mod_sites(p)?;
     if extra.is_empty() {
         let _ = fs::remove_file(p.libs().join("main_with_mods.sites")); // a list from mods that are gone must not stand for this lift
@@ -450,7 +465,7 @@ fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
 /// The last `fefw_build.py --check`: (done.json mtime and size, fefw.exe mtime, mods_fingerprint) -> current. The tools do not
 /// change while the launcher runs and a finished build rewrites done.json, so one Python run per finished build is enough, unless
 /// the code mods change: their exefs patches and hook sites are part of the build stamp.
-type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64);
+type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64, Option<String>);
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
 
 /// Switch NSO executable filenames that emulators/consoles load from a mod's `exefs/` (fefw_build.py `SWITCH_NSO_RE`).
@@ -668,7 +683,8 @@ pub(crate) fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
     let done = p.in_game(&["build", "done.json"]);
     let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
-    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_fingerprint(&p.mods()));
+    let sel_bid = selected_main_build_id(p);
+    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_fingerprint(&p.mods()), sel_bid);
     if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
             return *b;
@@ -676,6 +692,9 @@ pub(crate) fn package_build_ok(p: &Paths) -> bool {
     }
     let mut cmd = Command::new(p.python());
     cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
+    if p.exefs.join("main").is_file() {
+        cmd.arg("--exefs").arg(&p.exefs);
+    }
     // the build for this processor (cpu.rs): a fefw.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
         cmd.args(["--cpu", v]);
@@ -762,10 +781,16 @@ fn python_ok(p: &Paths) -> bool {
 fn exefs_ok(p: &Paths) -> bool {
     let dir = p.plain_exefs();
     let stamp = fs::read_to_string(dir.join("source.txt")).unwrap_or_default();
+    let build_matches = match (read_nso_build_id(&p.exefs.join("main")), read_nso_build_id(&dir.join("main"))) {
+        (Some(sel), Some(prep)) => same_build(&sel, &prep),
+        (Some(_), None) => false,
+        _ => true,
+    };
     MODULES.iter().all(|m| dir.join(m).is_file())
         && nso_flags(&dir.join("main")).is_some_and(|f| f & 0x87 == 0)
         // prepare_exefs.py records the dump's exefs as it was given (Set up runs it in the checkout)
         && stamp.lines().next().is_some_and(|l| crate::dump::same_place(l, &p.exefs, &p.repo))
+        && build_matches
 }
 
 /// The processor target (cpu.rs: "fma" or "compat") the libraries in `libs` were compiled for, kept beside them by the lift step. A
@@ -1410,8 +1435,16 @@ fn prepare_step(r: &Runner, p: &Paths, jobs: usize, runner_setting: &str) -> Res
     }
 }
 
-/// File count of the complete RomFS for the supported version (matches `game-build/fefw/src/fefw_main.cpp`).
+/// File count of the complete RomFS for each supported version (matches `runtime/games/fefw/fefw_addrs.cpp`).
 const EXPECTED_ROMFS_FILES: u64 = 252_686;
+const EXPECTED_ROMFS_FILES_196608: u64 = 253_086;
+
+fn expected_romfs_files(p: &Paths) -> u64 {
+    if selected_main_build_id(p).is_some_and(|bid| same_build(&bid, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536")) {
+        return EXPECTED_ROMFS_FILES_196608;
+    }
+    EXPECTED_ROMFS_FILES
+}
 
 /// Counts regular files under `root`, stopping once `limit` is reached. Returns `Ok(None)` if `cancel` is set.
 fn count_dir_files(root: &Path, limit: u64, cancel: &AtomicBool) -> Result<Option<u64>, String> {
@@ -1491,7 +1524,7 @@ fn verify_romfs_expected(r: &Runner, p: &Paths, expected: u64) -> Result<bool, S
 }
 
 fn verify_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
-    verify_romfs_expected(r, p, EXPECTED_ROMFS_FILES)
+    verify_romfs_expected(r, p, expected_romfs_files(p))
 }
 
 fn run_steps(r: &Runner, p: &Paths, jobs: usize, runner_setting: &str) -> Result<bool, String> {
@@ -1831,6 +1864,20 @@ mod tests {
             fs::write(dir.join("source.txt"), format!("{stamp}\nDB00\n")).unwrap();
             assert_eq!(exefs_ok(&p), ok, "{stamp}");
         }
+        // Replacing the dump at the same path with another game update must invalidate exefs_ok.
+        fs::create_dir_all(&p.exefs).unwrap();
+        let make_nso = |bid_byte: u8| {
+            let mut buf = vec![0u8; 0x60];
+            buf[..4].copy_from_slice(b"NSO0");
+            buf[0x40..0x60].fill(bid_byte);
+            buf
+        };
+        fs::write(dir.join("source.txt"), format!("{}\nDB00\n", crate::dump::fwd(&p.exefs))).unwrap();
+        fs::write(dir.join("main"), make_nso(0xDB)).unwrap();
+        fs::write(p.exefs.join("main"), make_nso(0xDB)).unwrap();
+        assert!(exefs_ok(&p), "same build ID at same path stays ok");
+        fs::write(p.exefs.join("main"), make_nso(0xBD)).unwrap();
+        assert!(!exefs_ok(&p), "different build ID at same path must refresh plain_exefs");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -155,18 +155,24 @@ class Env:
         self.opt = frozenset(x for x in (o.split(',') if o is not None else self.cfg.opt) if x and x != 'none')
         self.opt_flag_notes = []
         self.replace_mismatch = []    # GameConfig.inline_replace entries whose words did not match (lifted as usual)
+        # Per-build overrides (optional GameConfig.build_overrides keyed by 40-char uppercase NSO build ID)
+        bid = (self.img.meta.get('build_id') or '')[:40].upper()
+        bo = (getattr(self.cfg, 'build_overrides', None) or {}).get(bid, {})
+        self.inline_replace = bo.get('inline_replace', self.cfg.inline_replace)
+        hot_order = bo.get('hot_order', self.cfg.hot_order)
+        inline_edges = bo.get('inline_edges', self.cfg.inline_edges)
         # hot code layout (GameConfig.hot_order): guest entry -> rank
         self.hot_rank = {}
         # cross-shard inlining (GameConfig.inline_edges): caller -> [callees] that get a static copy in the caller's shard
         self.inline_edges = {}
-        if self.cfg.inline_edges and getattr(self.cfg, 'dir', None):
-            with open(os.path.join(self.cfg.dir, self.cfg.inline_edges), encoding="utf-8") as f:
+        if inline_edges and getattr(self.cfg, 'dir', None):
+            with open(os.path.join(self.cfg.dir, inline_edges), encoding="utf-8") as f:
                 for line in f:
                     t = line.split('#', 1)[0].split()
                     if len(t) == 2:
                         self.inline_edges.setdefault(int(t[0], 16), []).append(int(t[1], 16))
-        if self.cfg.hot_order and getattr(self.cfg, 'dir', None):
-            with open(os.path.join(self.cfg.dir, self.cfg.hot_order), encoding="utf-8") as f:
+        if hot_order and getattr(self.cfg, 'dir', None):
+            with open(os.path.join(self.cfg.dir, hot_order), encoding="utf-8") as f:
                 for line in f:
                     t = line.split('#', 1)[0].split()
                     if t:
@@ -329,7 +335,7 @@ def lift_function(env, entry):
         env.imports.add(env.plt_symbol(entry))
         return ('%svoid f_%x(Ctx *__restrict NX_NOESC c) { host_import(c, NX_IMPORT_ID(%d, %d)); }'
                 % (env.section_attr(entry), entry, env.module_index, sym), 0, [], [])
-    rep = env.cfg.inline_replace.get(entry) if getattr(env, 'no_replace', None) != entry else None
+    rep = env.inline_replace.get(entry) if getattr(env, 'no_replace', None) != entry else None
     if rep is not None:
         body, words = rep
         have = tuple(env.word(entry + 4 * i) for i in range(len(words)))
@@ -516,7 +522,7 @@ def _worker_text(entries):
 def inline_copy(env, callee):
     """A `static` copy fi_<callee> of a lifted function for the callers in this shard (GameConfig.inline_edges), so the host compiler
     can inline it there: the same text under another name. None for what is not a plain single-entry function of this module."""
-    if not (env.text_lo <= callee < env.text_hi) or callee not in env.ends or callee in env.cfg.inline_replace:
+    if not (env.text_lo <= callee < env.text_hi) or callee not in env.ends or callee in env.inline_replace:
         return None
     if env.plt_entry(callee) or callee in env.sites['entryhook'] or callee in env.sites['noinline'] or callee in env.sites['midhook']:
         return None
@@ -766,8 +772,8 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
         # context flags themselves; the other side (any caller / the callee) does not store them under the AAPCS64 assumption.
         log('%s: opt flags: %d functions read flags live at entry or after a call (kept in the context): %s'
             % (img.name, len(notes), ' '.join('%x%s%s' % (a, ' entry' if e else '', ' after-call' if c else '') for a, e, c in sorted(notes)[:40])))
-    replaced = sum(1 for a in all_funcs if a in env.cfg.inline_replace) - len(mism)
-    if env.cfg.inline_replace and (replaced or mism):
+    replaced = sum(1 for a in all_funcs if a in env.inline_replace) - len(mism)
+    if env.inline_replace and (replaced or mism):
         log('%s: inline_replace: %d functions replaced by native routines%s' % (img.name, replaced, (
             '; NOT replaced (instruction words differ, lifted as usual): ' + ' '.join('%x' % a for a in sorted(mism))) if mism else ''))
     return {'functions': len(all_funcs), 'files': files, 'instructions': insns, 'not_translated': bad, 'opt_flag_notes': sorted(notes),

@@ -1,0 +1,204 @@
+# hook sites of main (build BDE67CF40E0FE77113188F3AA9D01DD545C6B536, update 196608)
+# frame rate (runtime games/fefw/fefw_play.cpp, [fefw] fps60): the gameplay start's target frame rate store `str w9, [x8, #0x1dc]`
+# into the graphics object (w9 = 30, from `mov w9, #0x1e` at 0x71007bf1ac)
+inline 0x71007bf6e0
+# movies (runtime games/fefw/fefw_movie.cpp, [media] movies = host): the player's setup (0x1906510) picks native images or frames in CPU
+# buffers by the byte at +0x1318 (`ldrb w21` at 0x190654c); the host decoder fills CPU buffers, so the site at the next instruction sets w21 = 1.
+# On that path the player sets its frame count (+0xff8) to 4 only after making the buffers (2 by default, 0x1903ae0): the site before that sets it
+# first (nxnative-penis6 patches.py does both by rewriting the code)
+inline 0x7101935390
+inline 0x7101935474
+# frame update (runtime games/fefw/fefw_game.cpp, play mode): the present wrapper (nvnWindowSetPresentInterval, nvnQueuePresentTexture), once per
+# presented frame on the main thread; it pumps play mode (window events, the gamepad into the npad state)
+entryhook 0x710005d170
+# time step (runtime games/fefw/fefw_play.cpp, [fefw] smooth_step, on with fps120): app::time::Manager's step (0x180eea0) before its clamp
+# (`ldr s0, [x19, #0x168]`): s0 = the measured time since the last frame and s1 = the step the game chose (60 / target unless s0 is over it
+# by 0.1), both in frames of 1/59.94 s; the hook may replace s1
+inline 0x7101838a24
+# map cursor (runtime games/fefw/fefw_play.cpp, [fefw] cursor_real_time): game::map::Cursor::Impl::Tick (0x735020) moves the battle map
+# cursor (not the world map's, which is its own) by the stick times 5 * 60 / target frame rate (graphics +0x1dc) per frame; at each site s0 = 60 / target was just divided out
+# (`fdiv s0, s1, s0`) and the hook may replace it with the frame's real step
+inline 0x7100735c18
+inline 0x7100735c94
+# map mouse (runtime games/fefw/fefw_mapmouse.cpp): game::map::Cursor::Impl::Tick itself, so the cursor object (x0) is seen on every
+# path (the two sites above run only while the stick moves it)
+entryhook 0x7100735380
+# ... and where the Tick adds the frame's movement (sp + 0xc0, world units) to the position (sp + 0xa0): while the cursor is steered to the
+# cell under the pointer, the movement is the way to that cell's centre ([fefw] map_pointer_exact)
+inline 0x7100735d7c
+# ... and where its stick and mouse paths test the frame's motion (s9 / s8) before the movement: while the cursor is steered, a tiny motion
+# makes the Tick take the movement without any mouse motion of the player's
+inline 0x7100735bdc
+# world map mouse (runtime games/fefw/fefw_mapmouse.cpp, [fefw] map_pointer): the world map's cursor (its own, not the Tick above), in its
+# mouse path 0x1341620 right after 0x1342730 has put the frame's movement at sp + 0x10 (x19 = the cursor; all zero skips the move)
+inline 0x710134a5e0
+# ... and in its move 0x1342090 right after the movement is added to the position (`str q0, [x19, x22]`), before the map's bounds: the
+# position becomes the point under the pointer
+inline 0x710134b15c
+# mouse look (runtime games/fefw/fefw_camlook.cpp, [fefw] mouse_look): the base / dungeon camera's update, where it copies yaw (+0x340) and
+# pitch (+0x344) into the vector its transform is built from (`add x8, x19, #0x354`, x19 = the camera)
+inline 0x7100d408c4
+# ultrawide (runtime games/fefw/fefw_wide.cpp, [fefw] ultrawide). The camera, UI, scissor, marker, 2D-effect and movie sites follow Kompas9's
+# MIT-licensed 3440x1440 IPS for this build (github.com/Kompas9/Switch-Game-Patches, games/Fire-Emblem-Fortunes-Weave); the picture / window
+# and off-screen indicator sites are this port's. The runtime computes every value from the output's aspect.
+# perspective camera update (0xb51420), after its prologue: x0 = the camera, its aspect as two floats at +0x70 / +0x74 (16, 9)
+inline 0x7100b57800
+# the 2D draw info's projection setter (0x5769d0): `ret` after the 4x4 matrix is copied to x0 + 0x10 (1920x1080 layouts: 1/960, -1/540)
+inline 0x7100576a10
+# nn::ui2d Picture::Calculate (0x595740) and Window::Calculate (0x5af080), after their LoadMtx (vtable + 0xf8) put the pane's global matrix
+# into the draw info's model-view (+0x80) and before it goes to the pane's constant buffer: picture x19 / window x20 = the pane, the other
+# the draw info. A pane covering the whole 1920 layout width (dims, backdrops) is widened there
+inline 0x7100595784
+inline 0x71005af0b8
+# scissor pane (0x5975a0): before `fsub s4, s3, s5` the scissor's left edge s5 and width s7 are in viewport pixels (x1 = the draw info)
+inline 0x71005976d4
+# world-to-screen in 1920x1080 UI units: before `fmadd s1, s1, s2, s2` (s2 = 960; at 0xa7f148 `fmadd s2, s2, s3, s3`) the x is in NDC
+inline 0x7100a85128
+inline 0x7100b87fbc
+inline 0x7100d9a76c
+inline 0x7100d9b164
+inline 0x7100d9b2c8
+inline 0x7100d9b410
+inline 0x7100d9b558
+inline 0x7100d9b6a0
+inline 0x7100d9b7e4
+inline 0x7100d9b928
+inline 0x7100d9ba6c
+inline 0x7101941540
+inline 0x710194202c
+# off-screen indicator (0x18f3760): before `fmul s3, s2, s1` (s2 = 960) s1 is the x in NDC
+inline 0x7101922700
+# world map spots (runtime fefw_wide.cpp): the spot drawer (0x156b8c0 area) skips a spot whose screen position (from 0xa7f080,
+# already widened) lies outside 0..1920 x 0..1080 plus a margin, `fcmp s1, s0` with s1 = the left bound and s2 = the right one
+inline 0x7101586144
+# ... and a second test further on, after the spot's icon position is converted again: x within -100..2020 (`fcmp s0, s1` at 0x156c0fc,
+# s0 = x, used for both bounds)
+inline 0x71015862fc
+# ... and the on-screen tests of the world map's route drawing (0x156d680 and the code after it): `fcmp s0, #0.0` before x is
+# compared with 0 and 1920; s0 is overwritten with y right after
+inline 0x7101588134
+inline 0x7101588874
+inline 0x710158957c
+inline 0x71015895b4
+inline 0x71015895ec
+inline 0x7101589624
+inline 0x710158965c
+inline 0x7101589694
+inline 0x71015896cc
+inline 0x7101589704
+inline 0x7101589a9c
+inline 0x710158a1bc
+inline 0x710158ac98
+# ... and the on-screen test the route drawing calls per segment (0x13834b0, returns x within -m..1920+m and y within -m..1080+m):
+# `fcmp s2, s0` with s0 = x, compared again with 1920 + m before s0 is overwritten
+inline 0x710138cc68
+# ... and the route loop's bounds (0x156d680): x within -50..1970, kept on the stack (sp + 0x12c / + 0x128) and stored before
+# `str w12, [sp, #0x124]`, where the hook moves them out
+inline 0x71015879fc
+# 2D effects (0xb76680): the ortho built from the effect's screen size (x22) on the stack at sp + 0x80 before `movi d0, #0`; the two
+# full-target scissors (`blr x8`, vtable + 0x58); the epilogue
+inline 0x7100b7cc94
+inline 0x7100b7cf70
+inline 0x7100b7d0bc
+inline 0x7100b7d15c
+# stat radar chart (0x17d8e80, this port's own): after its loop has put the 8 ring points at sp + 0x20 (x, y floats in 1920x1080 layout pixels)
+# and the centre at sp + 0x10 (x) / sp + 0 (y), before they are pushed into the 2D primitive buffer (which is mapped over the whole output)
+inline 0x71017f8d30
+# world / quest map (this port's own): the location dots (0x16bb860) and the route lines (0x16bd660) are pushed into the same 2D primitive
+# buffer in 1920x1080 layout pixels. A batch's start (where x0 / [x0] is the renderer, before its batch start 0x19ca6c0) and its end (the
+# dots function's epilogue; the lines' loop exit before the tail-called batch end 0x19ca3e0): the end hook moves every vertex pushed since
+inline 0x71016da538
+inline 0x71016db598
+inline 0x71016dbda4
+inline 0x71016dc65c
+# movies (0x1904aa0): after the render target is set (`ldr x0, [x19, #8]`, x20 + 0x10 = its size) and before the tail-called draw
+# (vtable + 0x110); the midhook draws, puts the viewport back and returns
+inline 0x710193399c
+midhook 0x7101933a60
+# hub NPCs (runtime games/fefw/fefw_crowd.cpp, [fefw] npc_distance): the crowd update (map::zv crowd, 0x1041880).
+# model limit: before `str w8, [x19, #16]`, w8 = the game parameter "hub character model hash limit" (how many distinct NPC models the
+# crowd keeps loaded; at the limit an NPC whose model is not loaded yet is not shown, even close by)
+inline 0x7101049898
+# display distance: after s8 = the game parameter "hub character display distance" (an int, metres) and before `fmul s0, s8, s8`; the
+# update stores R^2, R^2, (R + 40)^2 and (R + 100)^2 as the crowd's show / hide distances
+inline 0x71010499d4
+# draw budget: after each of the update's three `fmov s9, #1.0` (the limit of max(cost / 600000, count / 80); once reached, every
+# further townsperson that frame is hidden)
+inline 0x710104a400
+inline 0x710104a618
+inline 0x710104a9a0
+# frame-rate fixes (runtime games/fefw/fefw_frame.cpp, [fefw] frame_fixes): per-frame amounts made for 30 fps kept at
+# their real speed at 60 and 120 (site map after Fortune's Eden, TheSneakyBadger, GPL-3.0-or-later). Each inline site is the instruction after
+# the one that makes the game's value: after the movk of a per-frame constant (dt 1/30, PhysX step, cloth gravity, easing factors, UI
+# timers), and in the cloth step (0xa68640), CharacterIllusion, CharacterLookAt, the map markers / UI angle / timer, PhysX substeps, the BGM
+# marquee and the avatar turntable. 0x652960 and 0x66af3c are the title / menu target stores (60, beside the gameplay one at 0x7bf1c0).
+inline 0x7100652960
+inline 0x710066af3c
+inline 0x7100a6e6cc
+inline 0x7100a6e718
+inline 0x7100a6e7c8
+inline 0x7100a6e7d4
+inline 0x7100a6e974
+inline 0x7100a6ea7c
+inline 0x7100ab8470
+inline 0x7100da8cec
+inline 0x7100f41b88
+inline 0x710108707c
+inline 0x7101088a3c
+inline 0x7101088a6c
+inline 0x710108d488
+inline 0x710108fbf8
+inline 0x7101091b34
+inline 0x7101091c48
+inline 0x7101091de8
+inline 0x7101092004
+inline 0x71010b5be8
+inline 0x71010df9c4
+inline 0x710112a1c0
+inline 0x710112a214
+inline 0x710112b07c
+inline 0x710112f93c
+inline 0x7101130ce4
+inline 0x7101132568
+inline 0x710113472c
+inline 0x7101134774
+inline 0x7101147510
+inline 0x7101147558
+inline 0x71011eee64
+inline 0x7101348994
+inline 0x7101348b1c
+inline 0x7101348cb8
+inline 0x71014e96bc
+inline 0x71014e9ea0
+inline 0x71015b5a18
+inline 0x71016847cc
+inline 0x71016c740c
+inline 0x71016c7418
+inline 0x71016c7598
+inline 0x71016c759c
+inline 0x71016c75e4
+inline 0x71017ebcec
+inline 0x71017ee678
+inline 0x71017eea44
+inline 0x71017eef7c
+inline 0x71017eeffc
+inline 0x71017ef018
+inline 0x71017ef044
+inline 0x71017ef078
+inline 0x71017ef098
+inline 0x71017ef140
+inline 0x71017ef15c
+inline 0x71017ef180
+inline 0x71017ef1a4
+# the cutscene quake block of evt::demo::Seq (0x11e9b50, from 0x11ea5cc to 0x11eb084) draws a new random offset each frame: it runs on 30 Hz
+# ticks, and on the other frames the midhook at its start runs the function's rest from the block's end (f_11eb084; flags are set again at
+# 0x11eb0b4 before anything reads them)
+midhook 0x71011f31ac
+midhook 0x71011f3c64
+# spoken text (fefw_frame.cpp, [fefw] frame_fixes): the talk sequence asks the text step 0x115d330 (x0 = the window's text, w1 =
+# letters to add, 3 a frame from 0x1154754) -> w0 finished; the entry hook skips it off the 30 Hz ticks (after Fortune's Eden v1.6.8.6)
+entryhook 0x7101165ad0
+# unit detail page crash (0x1702420, the page builder): for a unit with a mount whose class has no dismounted class (e.g. Io), the class's
+# exclusive-item count was read through a null class pointer (address 0x80). `csel x8, xzr, x22, eq` -> `mov x8, x22`: x8 is never null.
+# From xinthefreefallxai/ObeliskChamber patches/unitinfo_animal_crashfix.
+patch 0x7101721fb8 9a9603e8 aa1603e8

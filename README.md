@@ -94,7 +94,7 @@ in Desktop Mode, or with the plugin's **Build the game**.
 - A 64-bit CPU with SSE4.2 and POPCNT: an Intel Core i3 / i5 / i7 (2008) or newer, or an AMD FX (2011) / Ryzen or newer
 - A GPU with Vulkan 1.3 and an up-to-date driver
 - 16 GB of RAM and about 30 GB of free disk space
-- Your own decrypted dump of the game at update **131072**, in one of these forms:
+- Your own decrypted dump of the game at update **131072** (1.1.0) or **196608** (1.2.0), in one of these forms:
   - a folder with `exefs\` and `romfs\`
   - a dump folder with `base\` and `updates\<version>\` (with `updates\<version>\romfs\` already containing the full merged RomFS, base + update)
   - a [`.nup`](https://github.com/a55uka/nup) package
@@ -183,7 +183,7 @@ display language and uses English when the game has no translation for it. The c
 
 ## Troubleshooting
 
-- **"These game files are a different version"**: only update 131072 is supported. Check that you dumped the update, not only the
+- **"These game files are a different version"**: updates 131072 (1.1.0) and 196608 (1.2.0) are supported. Check that you dumped a supported update, not only the
   base game.
 - **Setup stopped or failed**: press **Set up** again to continue where it stopped. **Open full log** in the **Set up & build** card shows what
   went wrong.

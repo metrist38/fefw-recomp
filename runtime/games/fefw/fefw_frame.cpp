@@ -30,6 +30,7 @@
 //
 // [fefw] frame_fixes = 1 (default; the menu changes it live) and [fefw] frame_fixes_skip = a comma list of groups to leave alone: dt, shader,
 // physics, cloth, quake, anim, map, ui, text. At 30 fps every hook leaves the game's values as they are.
+#include "fefw_addrs.h"
 #include "fefw_game.h"
 
 #include <algorithm>
@@ -99,18 +100,8 @@ constexpr MovkSite kMovk[] = {
     {0x17cf474, 10, 0xbf19999a, Rule::Mul, kUi},
 };
 
-// The other sites (the hook address; what each does is at its function below).
-constexpr uint32_t kClothPhase = 0xa686ec, kClothBlend = 0xa68738, kClothDamp = 0xa687f4, kClothWind = 0xa68994, kClothPull = 0xa68a9c;
-constexpr uint32_t kQuakeStart = 0x11ea5cc, kQuakeEnd = 0x11eb084;
-constexpr uint32_t kTextStep = 0x115d330;           // entry hook: (x0 = the talk window's text, w1 = letters to add) -> w0 finished
-constexpr uint32_t kIllusion = 0x112291c, kLookAt = 0x10d7324;
-constexpr uint32_t kMapAngle = 0x133fb94, kMapHeight = 0x133feb8, kMapTimer = 0xf3a968;
-constexpr uint32_t kSubsteps = 0x14cf5dc;
-constexpr uint32_t kMarqueeSpeed = 0x16a8d6c, kMarqueeDelay = 0x16a8d78, kMarqueeLerp = 0x16a8ef8;
-constexpr uint32_t kTurnRelease[] = {0x17cf3fc, 0x17cf444, 0x17cf540, 0x17cf580};   // after `fmov s2, #6.0`
-constexpr uint32_t kTurnAngle[] = {0x17cf418, 0x17cf498, 0x17cf55c, 0x17cf5a4};     // after `ldr s1, [x19, #0xd4]`
-// The game's own target stores into the graphics object (+0x1dc): gameplay 30, the title and menus 60 (`mov w9, #...` before each).
-constexpr uint32_t kStoreGameplay = 0x7bf1c0, kStoreMenuA = 0x652960, kStoreMenuB = 0x66af3c;
+// The game's own target stores into the graphics object (+0x1dc): the title and menus 60 (gameplay store is in addrs().store_gameplay).
+constexpr uint32_t kStoreMenuA = 0x652960, kStoreMenuB = 0x66af3c;
 
 struct State {
     uint64_t base = 0x7100000000ull;
@@ -280,7 +271,7 @@ int hook_quake(::Ctx* c, uint64_t, void*) {
     if (full(scale(kQuake)) || s.tick.load(std::memory_order_relaxed)) return 0;
     int qs = s.quake_state.load(std::memory_order_acquire);
     if (qs == 0) {
-        auto fn = reinterpret_cast<void (*)(::Ctx*)>(fn_lookup(s.base + kQuakeEnd));
+        auto fn = reinterpret_cast<void (*)(::Ctx*)>(fn_lookup(s.base + addrs().quake_end));
         s.quake_rest.store(fn, std::memory_order_relaxed);
         qs = fn ? 1 : -1;
         s.quake_state.store(qs, std::memory_order_release);
@@ -419,7 +410,7 @@ uint32_t parse_skip(const std::string& list) {
 // passes it only after the proc has ended: no cry (at 120 a quarter). The callback is only ever called through its std::function, so it is
 // wrapped through the function table (no hook site needed): the step it reads is divided by s for the call (the 30 fps step for the same
 // clock speed) and put back after. [fefw] diag_voice (off) logs each death's first wait and how it ended.
-constexpr uint32_t kDieCb = 0x1085350, kVoiceBusy = 0x100100, kUnitTableGot = 0x216b488;
+constexpr uint32_t kVoiceBusy = 0x100100;
 GuestFn g_die_cb_orig = nullptr;
 bool g_voice_log = false;
 std::atomic<bool> g_die_cb_tried{false};
@@ -443,7 +434,7 @@ void die_cb_wrap(::Ctx* c) {
     uint64_t got = 0, table = 0, unit_obj = 0, inner = 0, clock = 0;
     vrd(c->x[1], &t);
     vrd(closure + 8, &unit);
-    const bool have = vrd(base + kUnitTableGot, &got) && vrd(got, &table) && table && unit <= 3 && vrd(table + unit * 0x18 + 40, &unit_obj) &&
+    const bool have = vrd(base + addrs().unit_table_got, &got) && vrd(got, &table) && table && unit <= 3 && vrd(table + unit * 0x18 + 40, &unit_obj) &&
                       vrd(unit_obj + 88, &inner) && vrd(inner + 304, &clock) && vrd(clock + 16, &step);
     const float sc = scale(kAnim);
     const bool scaled = have && sc < 1.0f && step > 0.0f;
@@ -479,10 +470,11 @@ void die_cb_wrap(::Ctx* c) {
 void die_cb_try_install() {
     if (g_die_cb_tried.exchange(true)) return;
     g_voice_log = config_get_bool("fefw", "diag_voice", false);
-    const uint64_t at = st().base + kDieCb;
+    const uint32_t die_cb = static_cast<uint32_t>(addrs().die_cb);
+    const uint64_t at = st().base + die_cb;
     g_die_cb_orig = fn_lookup(at);
     if (!g_die_cb_orig || !fn_lookup(st().base + kVoiceBusy)) {
-        NXLOG_W(kTag, "frame-rate fixes: the combat death cry callback (0x%x) is not in this build: death cries stay as they are", kDieCb);
+        NXLOG_W(kTag, "frame-rate fixes: the combat death cry callback (0x%x) is not in this build: death cries stay as they are", die_cb);
         return;
     }
     fn_register(at, &die_cb_wrap);
@@ -501,7 +493,6 @@ void die_cb_try_install() {
 // table: between 30 Hz steps it is not called at all, and on a step it is called with the clock frames since the last one
 // ([+0x48] + 0x68, frames of 1/59.94 s; put back after the call), so every skeleton is called once per 30 Hz step, as at 30 fps.
 // Group anim: off with the frame-rate fixes, and with [fefw] frame_fixes_skip = anim.
-constexpr uint32_t kSpineManager = 0x1940d60;
 GuestFn g_spine_orig = nullptr;
 std::mutex g_spine_mu;
 std::unordered_map<uint64_t, float> g_spine_acc;   // manager -> clock frames since its last 30 Hz step; under g_spine_mu
@@ -531,9 +522,10 @@ void spine_mgr_wrap(::Ctx* c) {
 }
 void spine_try_install() {
     if (g_spine_tried.exchange(true)) return;
-    const uint64_t at = st().base + kSpineManager;
+    const uint32_t spine_mgr = static_cast<uint32_t>(addrs().spine_manager);
+    const uint64_t at = st().base + spine_mgr;
     if (!(g_spine_orig = fn_lookup(at))) {
-        NXLOG_W(kTag, "frame-rate fixes: the Spine manager (0x%x) is not in this build: talk portraits stay as they are", kSpineManager);
+        NXLOG_W(kTag, "frame-rate fixes: the Spine manager (0x%x) is not in this build: talk portraits stay as they are", spine_mgr);
         return;
     }
     fn_register(at, &spine_mgr_wrap);
@@ -554,22 +546,24 @@ void frame_install(uint64_t base) {
         if (g != "accel" && g != "match") NXLOG_W(kTag, "[fefw] cloth_gravity = %s: not match or accel, match is used", g.c_str());
         s.cloth_match.store(g != "accel");
     }
+    const Addrs& a = addrs();
     size_t n = 0;
-    for (const MovkSite& m : kMovk) n += hook_add_inline(base + m.off + 4, &hook_movk, const_cast<MovkSite*>(&m)) ? 1 : 0;
-    struct { uint32_t off; InlineHookFn fn; } const items[] = {
-        {kClothPhase, hook_cloth_phase}, {kClothBlend, hook_cloth_blend}, {kClothDamp, hook_cloth_damp}, {kClothWind, hook_cloth_wind},
-        {kClothPull, hook_cloth_pull}, {kIllusion, hook_illusion}, {kLookAt, hook_look_at}, {kMapAngle, hook_map_angle},
-        {kMapHeight, hook_map_height}, {kMapTimer, hook_map_timer}, {kSubsteps, hook_substeps}, {kMarqueeSpeed, hook_marquee_speed},
-        {kMarqueeDelay, hook_marquee_delay}, {kMarqueeLerp, hook_marquee_lerp},
-        {kTurnRelease[0], hook_turn_release}, {kTurnRelease[1], hook_turn_release}, {kTurnRelease[2], hook_turn_release}, {kTurnRelease[3], hook_turn_release},
-        {kTurnAngle[0], hook_turn_angle}, {kTurnAngle[1], hook_turn_angle}, {kTurnAngle[2], hook_turn_angle}, {kTurnAngle[3], hook_turn_angle},
-        {kStoreGameplay, hook_store_gameplay}, {kStoreMenuA, hook_store_menu}, {kStoreMenuB, hook_store_menu},
+    for (size_t i = 0; i < sizeof(kMovk) / sizeof(kMovk[0]); ++i)
+        n += hook_add_inline(base + a.movk_off[i] + 4, &hook_movk, const_cast<MovkSite*>(&kMovk[i])) ? 1 : 0;
+    struct { uint64_t off; InlineHookFn fn; } const items[] = {
+        {a.cloth_phase, hook_cloth_phase}, {a.cloth_blend, hook_cloth_blend}, {a.cloth_damp, hook_cloth_damp}, {a.cloth_wind, hook_cloth_wind},
+        {a.cloth_pull, hook_cloth_pull}, {a.illusion, hook_illusion}, {a.look_at, hook_look_at}, {a.map_angle, hook_map_angle},
+        {a.map_height, hook_map_height}, {a.map_timer, hook_map_timer}, {a.substeps, hook_substeps}, {a.marquee_speed, hook_marquee_speed},
+        {a.marquee_delay, hook_marquee_delay}, {a.marquee_lerp, hook_marquee_lerp},
+        {a.turn_release[0], hook_turn_release}, {a.turn_release[1], hook_turn_release}, {a.turn_release[2], hook_turn_release}, {a.turn_release[3], hook_turn_release},
+        {a.turn_angle[0], hook_turn_angle}, {a.turn_angle[1], hook_turn_angle}, {a.turn_angle[2], hook_turn_angle}, {a.turn_angle[3], hook_turn_angle},
+        {a.store_gameplay, hook_store_gameplay}, {kStoreMenuA, hook_store_menu}, {kStoreMenuB, hook_store_menu},
     };
     for (const auto& it : items) n += hook_add_inline(base + it.off, it.fn) ? 1 : 0;
-    // the quake's 30 Hz block needs the lifted rest of its function (the midhook site 0x11eb084 in main.sites), looked up at the first quake:
+    // the quake's 30 Hz block needs the lifted rest of its function (the midhook site quake_end in main.sites), looked up at the first quake:
     // the lifted modules are registered after play mode installs its hooks
-    n += hook_add_mid(base + kQuakeStart, &hook_quake) ? 1 : 0;
-    n += hook_add_entry(base + kTextStep, &hook_text_step) ? 1 : 0;
+    n += hook_add_mid(base + a.quake_start, &hook_quake) ? 1 : 0;
+    n += hook_add_entry(base + a.text_step, &hook_text_step) ? 1 : 0;
     std::string skipped;
     for (int g = 0; g < kGroups; ++g)
         if (s.skip >> g & 1u) skipped += std::string(skipped.empty() ? "" : ", ") + kGroupNames[g];
