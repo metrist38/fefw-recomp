@@ -28,6 +28,16 @@
 // gravity and wind by F = Q (1 - Q^s) / ((1 - Q) Q^s), Q = 1 - k, which keeps the settled position of the 30 fps step for every k (F is
 // about s for a weak turn and tends to s^2 only as k -> 0, where nothing holds the point and gravity is a plain acceleration).
 //
+// Map cursor hold delay (map group): game::map::Cursor::Impl::Tick (0x735020) counts the frames a D-pad direction is held in the cursor's
+// +0xac (min(count, 7) + 1 each frame, reset to 0 at 0x735100 when it is let go) and slides the cursor on once the count is 8: 7 frames of
+// 1/30 s after the press, ~233 ms. At 60 fps that came after ~117 ms and at 120 after ~58 ms, so a tap often moved two squares. At the
+// store (0x7352e8, w11 = the new count) the time held since the press frame is added up in 30 fps frames (s a frame) and the count is held
+// at 7 until that reaches 7: the same ~233 ms at every frame rate. Y held (the fast cursor) skips the delay, as in the game.
+// The world map cursor (game::gmap::Cursor, tick 0x133fb60) has its own copy: the direction in +0x148, the count in +0x140 (min(count, 7)
+// + 1, reset with the direction) and the free movement in +0x144, which grows by the time manager's step (real time) once the count
+// read at the start of the frame is 7, so 7 frames of 1/30 s after the press as well. There the branch after the store (0x13404e4,
+// w8 = the new count) uses the old count, so the count is held at 6 until the time held reaches 7 by the next frame.
+//
 // [fefw] frame_fixes = 1 (default; the menu changes it live) and [fefw] frame_fixes_skip = a comma list of groups to leave alone: dt, shader,
 // physics, cloth, quake, anim, map, ui, text. At 30 fps every hook leaves the game's values as they are.
 #include "fefw_game.h"
@@ -105,6 +115,8 @@ constexpr uint32_t kQuakeStart = 0x11ea5cc, kQuakeEnd = 0x11eb084;
 constexpr uint32_t kTextStep = 0x115d330;           // entry hook: (x0 = the talk window's text, w1 = letters to add) -> w0 finished
 constexpr uint32_t kIllusion = 0x112291c, kLookAt = 0x10d7324;
 constexpr uint32_t kMapAngle = 0x133fb94, kMapHeight = 0x133feb8, kMapTimer = 0xf3a968;
+constexpr uint32_t kCursorHold = 0x7352e8;          // `str w11, [x19, #0xac]` in game::map::Cursor::Impl::Tick: the D-pad hold count
+constexpr uint32_t kGmapCursorHold = 0x13404e4;     // `str w8, [x19, #0x140]` in the world map cursor's tick: its D-pad hold count
 constexpr uint32_t kSubsteps = 0x14cf5dc;
 constexpr uint32_t kMarqueeSpeed = 0x16a8d6c, kMarqueeDelay = 0x16a8d78, kMarqueeLerp = 0x16a8ef8;
 constexpr uint32_t kTurnRelease[] = {0x17cf3fc, 0x17cf444, 0x17cf540, 0x17cf580};   // after `fmov s2, #6.0`
@@ -341,6 +353,40 @@ void hook_map_timer(::Ctx* c, uint64_t, void*) {
     c->v[1].f[0] /= s;
     count(kMap);
 }
+// map cursor hold delay: w11 = min(count, 7) + 1 is about to be stored (1 on the press frame). The cursor slides on at 8, so the count is
+// kept at 7 until 7 frames of 1/30 s have passed since the press frame (see the top of the file). Whether to hold it comes from the target
+// (count_scale), not from this frame's s: a slow frame at 60 or 120 fps has s = 1 too, and must not let the 8 through early.
+std::mutex g_hold_mu;
+std::unordered_map<uint64_t, float> g_hold;   // cursor (x19) -> 30 fps frames held since the press frame; under g_hold_mu
+float cursor_held(uint64_t cursor, uint32_t n, float s) {
+    std::lock_guard<std::mutex> lk(g_hold_mu);
+    if (g_hold.size() > 64) g_hold.clear();
+    float& acc = g_hold[cursor];
+    acc = n == 1 ? 0.0f : acc + s;   // kept up at 30 fps too, so a change of frame rate during a hold carries on from the time held
+    return acc;
+}
+void hook_cursor_hold(::Ctx* c, uint64_t, void*) {
+    const uint32_t n = static_cast<uint32_t>(c->x[11]);
+    if (n < 1 || n > 8) return;
+    const float s = scale(kMap);
+    const float held = cursor_held(c->x[19], n, s);
+    if (full(count_scale(kMap)) || n == 1) return;
+    c->x[11] = held >= 6.999f ? 8u : std::min(n, 7u);
+    count(kMap);
+}
+// world map cursor hold delay: w8 = min(count, 7) + 1 is about to be stored (1 on the press frame). The next frame moves freely when the
+// count it reads is 7 or more, so the count is kept at 6 until the time held will have reached 7 frames of 1/30 s by then. The next frame
+// is reckoned at the target's step (count_scale), not at this frame's s, which after a slow frame would bring the release forward.
+void hook_gmap_cursor_hold(::Ctx* c, uint64_t, void*) {
+    const uint32_t n = static_cast<uint32_t>(c->x[8]);
+    if (n < 1 || n > 8) return;
+    const float s = scale(kMap);
+    const float held = cursor_held(c->x[19], n, s);
+    const float step = count_scale(kMap);
+    if (full(step) || n == 1 || n == 8) return;   // 8: already moving freely
+    c->x[8] = held + step >= 6.999f ? std::max(n, 7u) : std::min(n, 6u);
+    count(kMap);
+}
 // PhysX substeps of the frame's step: w8 = 2, w9 = 4 (when sped up) -> about 1/60 s each
 void hook_substeps(::Ctx* c, uint64_t, void*) {
     const float s = scale(kPhysics);
@@ -559,7 +605,8 @@ void frame_install(uint64_t base) {
     struct { uint32_t off; InlineHookFn fn; } const items[] = {
         {kClothPhase, hook_cloth_phase}, {kClothBlend, hook_cloth_blend}, {kClothDamp, hook_cloth_damp}, {kClothWind, hook_cloth_wind},
         {kClothPull, hook_cloth_pull}, {kIllusion, hook_illusion}, {kLookAt, hook_look_at}, {kMapAngle, hook_map_angle},
-        {kMapHeight, hook_map_height}, {kMapTimer, hook_map_timer}, {kSubsteps, hook_substeps}, {kMarqueeSpeed, hook_marquee_speed},
+        {kMapHeight, hook_map_height}, {kMapTimer, hook_map_timer}, {kCursorHold, hook_cursor_hold},
+        {kGmapCursorHold, hook_gmap_cursor_hold}, {kSubsteps, hook_substeps}, {kMarqueeSpeed, hook_marquee_speed},
         {kMarqueeDelay, hook_marquee_delay}, {kMarqueeLerp, hook_marquee_lerp},
         {kTurnRelease[0], hook_turn_release}, {kTurnRelease[1], hook_turn_release}, {kTurnRelease[2], hook_turn_release}, {kTurnRelease[3], hook_turn_release},
         {kTurnAngle[0], hook_turn_angle}, {kTurnAngle[1], hook_turn_angle}, {kTurnAngle[2], hook_turn_angle}, {kTurnAngle[3], hook_turn_angle},

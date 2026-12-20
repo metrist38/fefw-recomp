@@ -132,8 +132,12 @@ inline 0x7101042c20
 # the one that makes the game's value: after the movk of a per-frame constant (dt 1/30, PhysX step, cloth gravity, easing factors, UI
 # timers), and in the cloth step (0xa68640), CharacterIllusion, CharacterLookAt, the map markers / UI angle / timer, PhysX substeps, the BGM
 # marquee and the avatar turntable. 0x652960 and 0x66af3c are the title / menu target stores (60, beside the gameplay one at 0x7bf1c0).
+# 0x7352e8 is the map cursor's D-pad hold count store (`str w11, [x19, #0xac]` in game::map::Cursor::Impl::Tick, w11 = the new count).
+# 0x13404e4 is the world map cursor's (game::gmap::Cursor) D-pad hold count store (`str w8, [x19, #0x140]`, w8 = the new count).
 inline 0x7100652960
 inline 0x710066af3c
+inline 0x71007352e8
+inline 0x71013404e4
 inline 0x7100a686ec
 inline 0x7100a68738
 inline 0x7100a687e8
