@@ -15,6 +15,13 @@
             "graphics": {
                 "vulkan": "1.3"
             }
+        },
+        "minimum": {
+            "os": "Windows 10 or 11, 64-bit, or Linux with Proton or Wine",
+            "cpu": "A 64-bit CPU with SSE4.2 and POPCNT: an Intel Core i3 / i5 / i7 (2008) or newer, or an AMD FX (2011) / Ryzen or newer",
+            "gpu": "A GPU with Vulkan 1.3 and an up-to-date driver",
+            "ram": "16 GB",
+            "storage": "about 30 GB of free disk space"
         }
     },
     "inputs": [
@@ -70,7 +77,8 @@
         ],
         "env": {
             "NXRT_UPDATE_CHECK": "false"
-        }
+        },
+        "opens": "game"
     },
     "exit_codes": {
         "10": "fefw.exe and fefw_rt.dll are from different releases. Run Set up again.",
